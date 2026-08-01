@@ -115,7 +115,8 @@ export function WorkspaceScreen({ adapter, project, onExit }: Props) {
       {state.status === 'media-invalid' && (
         <div className="banner banner-error">
           <span>
-            媒体数据缺失或已损坏（{project.mediaName}）。批注仍然安全；请重新选择同一文件以继续审阅。
+            {state.error ??
+              `媒体数据缺失或已损坏（${project.mediaName}）。批注仍然安全；请重新选择同一文件以继续审阅。`}
           </span>
           <button className="btn btn-primary" onClick={() => replaceInput.current?.click()}>
             重新选择媒体文件

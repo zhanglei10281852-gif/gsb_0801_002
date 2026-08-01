@@ -1,10 +1,13 @@
 /** 项目列表与新建项目（选择本地媒体 → 探测时长 → 入库）。 */
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { formatUs, secondsToUs } from '../lib/time';
-import type { MediaKind, Project } from '../lib/types';
+import type { ImportRecord, MediaKind, Project } from '../lib/types';
 import type { StorageAdapter } from '../storage/adapter';
 import { getTabId } from '../lib/ids';
+import { exportProjectPackage } from '../transfer/importer';
+import { serializePackage } from '../transfer/package';
+import { ImportDialog } from './ImportDialog';
 import { LoadingScreen } from './common';
 
 interface Props {
@@ -42,8 +45,16 @@ function probeDuration(file: File, kind: MediaKind): Promise<number> {
 
 export function ProjectListScreen({ adapter, projects, onRefresh, onOpen, onError }: Props) {
   const fileInput = useRef<HTMLInputElement>(null);
+  const pkgInput = useRef<HTMLInputElement>(null);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [exportingId, setExportingId] = useState<string | null>(null);
+  const [activeImports, setActiveImports] = useState<ImportRecord[]>([]);
+
+  useEffect(() => {
+    void adapter.listActiveImports().then(setActiveImports).catch(() => setActiveImports([]));
+  }, [adapter, projects]);
 
   const handleFile = async (file: File) => {
     const kind = detectKind(file);
@@ -87,6 +98,26 @@ export function ProjectListScreen({ adapter, projects, onRefresh, onOpen, onErro
     }
   };
 
+  const handleExport = async (project: Project) => {
+    setExportingId(project.id);
+    try {
+      const pkg = await exportProjectPackage(project.id, adapter);
+      const blob = new Blob([serializePackage(pkg)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${project.name}.reviewpack.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      onError(err);
+    } finally {
+      setExportingId(null);
+    }
+  };
+
+  const importOf = (projectId: string) => activeImports.find((r) => r.projectId === projectId);
+
   if (creating) {
     return <LoadingScreen text="正在导入媒体并建立项目…" />;
   }
@@ -102,6 +133,9 @@ export function ProjectListScreen({ adapter, projects, onRefresh, onOpen, onErro
         <button className="btn btn-primary" onClick={() => fileInput.current?.click()}>
           选择本地媒体，新建审阅项目
         </button>
+        <button className="btn" onClick={() => pkgInput.current?.click()}>
+          导入审阅包
+        </button>
         <input
           ref={fileInput}
           type="file"
@@ -113,8 +147,40 @@ export function ProjectListScreen({ adapter, projects, onRefresh, onOpen, onErro
             if (f) void handleFile(f);
           }}
         />
+        <input
+          ref={pkgInput}
+          type="file"
+          accept=".json,application/json"
+          hidden
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = '';
+            if (f) setImportFile(f);
+          }}
+        />
       </div>
       {createError && <p className="error-text">{createError}</p>}
+
+      {importFile && (
+        <ImportDialog
+          adapter={adapter}
+          file={importFile}
+          onClose={() => {
+            setImportFile(null);
+            onRefresh();
+          }}
+          onOpenProject={(projectId) => {
+            setImportFile(null);
+            const target = projects.find((p) => p.id === projectId);
+            if (target) onOpen(target);
+            else
+              void adapter.loadProject(projectId).then((snap) => {
+                onRefresh();
+                onOpen(snap.project);
+              });
+          }}
+        />
+      )}
 
       {projects.length === 0 ? (
         <div className="empty-state">
@@ -125,20 +191,39 @@ export function ProjectListScreen({ adapter, projects, onRefresh, onOpen, onErro
         </div>
       ) : (
         <ul className="project-list">
-          {projects.map((p) => (
-            <li key={p.id} className="project-card">
-              <button className="project-main" onClick={() => onOpen(p)}>
-                <span className="project-name">{p.name}</span>
-                <span className="muted">
-                  {p.mediaKind === 'video' ? '视频' : '音频'} · {p.mediaName} · 时长{' '}
-                  {formatUs(p.durationUs)}
-                </span>
-              </button>
-              <button className="btn btn-danger" onClick={() => void handleDelete(p)}>
-                删除
-              </button>
-            </li>
-          ))}
+          {projects.map((p) => {
+            const importing = importOf(p.id);
+            return (
+              <li key={p.id} className="project-card">
+                <button className="project-main" onClick={() => onOpen(p)}>
+                  <span className="project-name">{p.name}</span>
+                  <span className="muted">
+                    {p.mediaKind === 'video' ? '视频' : '音频'} · {p.mediaName} · 时长{' '}
+                    {formatUs(p.durationUs)}
+                    {p.originMachineId ? ` · 来自 ${p.originMachineId}` : ''}
+                  </span>
+                  {importing && (
+                    <span className="import-badge">
+                      导入中 {importing.nextIndex}/{importing.totalOps} · 来源{' '}
+                      {importing.originMachineId} · 重新选择同一包文件可继续
+                    </span>
+                  )}
+                </button>
+                <div className="card-actions">
+                  <button
+                    className="btn"
+                    disabled={exportingId === p.id}
+                    onClick={() => void handleExport(p)}
+                  >
+                    {exportingId === p.id ? '导出中…' : '导出'}
+                  </button>
+                  <button className="btn btn-danger" onClick={() => void handleDelete(p)}>
+                    删除
+                  </button>
+                </div>
+              </li>
+            );
+          })}
         </ul>
       )}
     </div>

@@ -6,7 +6,7 @@
 import { STORES, type LowBackend, type LowTx } from './backend';
 
 const DB_NAME = 'field-review-desk';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 export class IdbBackend implements LowBackend {
   private db: IDBDatabase | null = null;

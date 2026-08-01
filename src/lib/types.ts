@@ -18,6 +18,8 @@ export interface Annotation {
   note: string;
   /** 单调递增修订号（= 最后一次修改它的 op 的 seq）。 */
   rev: number;
+  /** 产生当前版本的全局 op 标识（跨机器因果判定用）。 */
+  lastOpId?: string;
   updatedAtUs: Micros;
   deleted: boolean;
 }
@@ -32,6 +34,10 @@ export interface Project {
   mediaName: string;
   mediaSize: number;
   durationUs: Micros;
+  /** 媒体内容指纹（SHA-256 十六进制）。本地创建的项目可为空，导出时补齐。 */
+  mediaSha256?: string;
+  /** 项目来源机器（导入的项目记录导出方机器指纹）。 */
+  originMachineId?: string;
   createdAtUs: Micros;
   updatedAtUs: Micros;
 }
@@ -46,14 +52,18 @@ export type OpKind = 'annotation.put' | 'annotation.delete' | 'project.update';
 export interface Op {
   /** 项目内单调递增序号，同一事务内从 meta 计数器分配，永不复用。 */
   seq: number;
+  /** 全局唯一标识（跨机器去重）：导出/导入时保持不变。 */
+  opId?: string;
   projectId: string;
   /** 产生该操作的窗口标识，冲突追溯用。 */
   tabId: string;
   kind: OpKind;
   /** annotation.put/delete 时为完整 Annotation 快照。 */
   payload: unknown;
-  /** 写入方基于的 annotation rev；用于并发冲突检测。 */
+  /** 写入方基于的 annotation rev；本机并发冲突检测用。 */
   baseRev: number | null;
+  /** 写入方基于的版本的 opId；跨机器导入时做因果冲突检测。 */
+  baseOpId?: string | null;
   state: 'pending' | 'applied';
   createdAtUs: Micros;
 }
@@ -76,6 +86,25 @@ export interface Conflict {
 export interface PlaybackState {
   projectId: string;
   positionUs: Micros;
+  updatedAtUs: Micros;
+}
+
+/** 审阅包导入游标：支持暂停后继续、崩溃恢复与幂等重导。 */
+export interface ImportRecord {
+  /** = 包校验和（SHA-256），天然幂等键。 */
+  packageId: string;
+  projectId: string;
+  projectName: string;
+  originMachineId: string;
+  exportedAtUs: Micros;
+  totalOps: number;
+  /** 下一条待导入 op 在包内数组中的下标。 */
+  nextIndex: number;
+  /** 本次导入产生的待处理冲突数。 */
+  conflicts: number;
+  /** 项目是否由本次导入创建（取消时据此整体清理，不留半成品）。 */
+  createdProject: boolean;
+  status: 'in-progress';
   updatedAtUs: Micros;
 }
 

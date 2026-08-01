@@ -8,12 +8,14 @@
 import type {
   Annotation,
   Conflict,
+  ImportRecord,
   Op,
   OpKind,
   PlaybackState,
   Project,
   ProjectSnapshot,
 } from '../lib/types';
+import type { ReviewPackage } from '../transfer/package';
 
 export interface CreateProjectInput {
   name: string;
@@ -77,4 +79,38 @@ export interface StorageAdapter {
 
   /** 浏览器不支持 estimate 时返回 null。 */
   estimate(): Promise<StorageEstimate | null>;
+
+  // ---------- 审阅包（离线交接） ----------
+
+  /** 本机持久标识（作为包来源展示），首次调用时生成并持久化。 */
+  getMachineId(): Promise<string>;
+
+  /** 汇总导出所需的全部持久化数据（先执行崩溃恢复）。媒体缺失时 mediaBlob 为 null。 */
+  exportProjectData(projectId: string): Promise<{
+    project: Project;
+    ops: Op[];
+    machineId: string;
+    mediaBlob: Blob | null;
+  }>;
+
+  /**
+   * 导入准备（单事务）：同一 packageId 已存在游标则直接返回（幂等续传）；
+   * 项目不存在则以包内固定 id 创建，并写入游标。
+   */
+  prepareImport(pkg: ReviewPackage): Promise<ImportRecord>;
+
+  /**
+   * 应用一包内的一段 op（单事务 = 回滚单元）：按 opId 去重，
+   * 因果不匹配生成冲突而非覆盖；随后推进游标。
+   */
+  applyImportChunk(packageId: string, ops: Op[], nextIndex: number): Promise<Conflict[]>;
+
+  /** 导入完成：清除游标（再次导入同一包将靠 opId 去重而幂等）。 */
+  finishImport(packageId: string): Promise<void>;
+
+  getImportRecord(packageId: string): Promise<ImportRecord | null>;
+  listActiveImports(): Promise<ImportRecord[]>;
+
+  /** 取消导入：若项目由该导入创建则整体删除，不留半成品。 */
+  cancelImport(packageId: string): Promise<void>;
 }

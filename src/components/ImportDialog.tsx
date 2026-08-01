@@ -1,0 +1,193 @@
+/** 导入对话框：展示包来源、进度，支持暂停/继续/取消。 */
+
+import { useEffect, useRef, useState } from 'react';
+import type { ImportRecord } from '../lib/types';
+import type { StorageAdapter } from '../storage/adapter';
+import { PackageImporter, type ImportProgress } from '../transfer/importer';
+import type { ReviewPackage } from '../transfer/package';
+
+interface Props {
+  adapter: StorageAdapter;
+  file: File;
+  onClose: (changed: boolean) => void;
+  onOpenProject: (projectId: string) => void;
+}
+
+type Stage = 'validating' | 'invalid' | 'ready' | 'importing' | 'done' | 'error';
+
+export function ImportDialog({ adapter, file, onClose, onOpenProject }: Props) {
+  const importerRef = useRef<PackageImporter | null>(null);
+  if (!importerRef.current) importerRef.current = new PackageImporter(adapter);
+  const importer = importerRef.current;
+
+  const [stage, setStage] = useState<Stage>('validating');
+  const [pkg, setPkg] = useState<ReviewPackage | null>(null);
+  const [progress, setProgress] = useState<ImportProgress | null>(null);
+  const [resumeRecord, setResumeRecord] = useState<ImportRecord | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const changedRef = useRef(false);
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const text = await file.text();
+        const parsed = await importer.inspect(text);
+        setPkg(parsed);
+        const existing = await adapter.getImportRecord(parsed.packageId);
+        setResumeRecord(existing);
+        setStage('ready');
+      } catch (err) {
+        setMessage(err instanceof Error ? err.message : String(err));
+        setStage('invalid');
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file]);
+
+  const start = async () => {
+    if (!pkg) return;
+    setStage('importing');
+    const final = await importer.run(pkg, {
+      onProgress: (p) => setProgress(p),
+    });
+    if (final.stage === 'done') {
+      changedRef.current = true;
+      setStage('done');
+    } else if (final.stage === 'error') {
+      setMessage(final.error ?? '导入失败');
+      setStage('error');
+    } else {
+      // 暂停：回到 ready，可继续或取消
+      setResumeRecord(final.record);
+      setStage('ready');
+    }
+  };
+
+  const cancel = async () => {
+    if (!pkg) return;
+    await adapter.cancelImport(pkg.packageId);
+    changedRef.current = true;
+    onClose(true);
+  };
+
+  const pct =
+    progress && progress.totalOps > 0
+      ? Math.round((progress.doneOps / progress.totalOps) * 100)
+      : progress?.stage === 'done'
+        ? 100
+        : 0;
+
+  return (
+    <div className="dialog-backdrop" role="dialog" aria-modal="true" aria-label="导入审阅包">
+      <div className="dialog">
+        <h2>导入审阅包</h2>
+
+        {stage === 'validating' && <p className="muted">正在校验审阅包完整性与指纹…</p>}
+
+        {stage === 'invalid' && (
+          <>
+            <p className="error-text">{message}</p>
+            <p className="muted">未对本机数据做任何修改。</p>
+            <div className="actions-row">
+              <button className="btn" onClick={() => onClose(false)}>
+                关闭
+              </button>
+            </div>
+          </>
+        )}
+
+        {pkg && stage !== 'validating' && stage !== 'invalid' && (
+          <div className="pkg-info">
+            <p>
+              <strong>{pkg.project.name}</strong>（{pkg.media.kind === 'video' ? '视频' : '音频'} ·{' '}
+              {pkg.media.name}）
+            </p>
+            <p className="muted">
+              来源机器 {pkg.origin.machineId} · 导出于{' '}
+              {new Date(Number(BigInt(pkg.exportedAtUs) / 1000n)).toLocaleString()} · 操作记录{' '}
+              {pkg.ops.length} 条 · 媒体指纹{' '}
+              {pkg.media.sha256 ? `${pkg.media.sha256.slice(0, 12)}…` : '缺失（导入后需人工核对媒体）'}
+            </p>
+            {resumeRecord && (
+              <p className="muted">
+                检测到此包的未完成导入：已从 {resumeRecord.nextIndex}/{resumeRecord.totalOps} 处继续，
+                不会重复写入。
+              </p>
+            )}
+          </div>
+        )}
+
+        {stage === 'ready' && (
+          <div className="actions-row">
+            <button className="btn btn-primary" onClick={() => void start()}>
+              {resumeRecord ? '继续导入' : '开始导入'}
+            </button>
+            {resumeRecord?.createdProject && (
+              <button className="btn btn-danger" onClick={() => void cancel()}>
+                取消并清理已导入部分
+              </button>
+            )}
+            <button className="btn" onClick={() => onClose(changedRef.current)}>
+              关闭
+            </button>
+          </div>
+        )}
+
+        {stage === 'importing' && (
+          <>
+            <div className="progress-track" aria-label="导入进度">
+              <div className="progress-fill" style={{ width: `${pct}%` }} />
+            </div>
+            <p className="muted">
+              正在导入操作记录 {progress?.doneOps ?? 0}/{progress?.totalOps ?? 0}（{pct}%）
+            </p>
+            <div className="actions-row">
+              <button className="btn" onClick={() => importer.pause()}>
+                暂停（稍后重新选择同一文件可继续）
+              </button>
+            </div>
+          </>
+        )}
+
+        {stage === 'done' && pkg && (
+          <>
+            <p>导入完成。</p>
+            {progress && progress.conflicts > 0 ? (
+              <p className="error-text">
+                有 {progress.conflicts} 处并发冲突需要人工处理：双方版本都已完整保留，
+                请在打开项目后到「冲突」面板选择保留哪一份。
+              </p>
+            ) : (
+              <p className="muted">没有产生冲突。</p>
+            )}
+            <div className="actions-row">
+              <button className="btn btn-primary" onClick={() => onOpenProject(pkg.project.id)}>
+                打开项目
+              </button>
+              <button className="btn" onClick={() => onClose(true)}>
+                关闭
+              </button>
+            </div>
+          </>
+        )}
+
+        {stage === 'error' && (
+          <>
+            <p className="error-text">{message}</p>
+            <p className="muted">
+              失败的数据块已整体回滚；解决原因（如清理存储空间）后重新选择同一文件即可继续。
+            </p>
+            <div className="actions-row">
+              <button className="btn" onClick={() => setStage('ready')}>
+                返回
+              </button>
+              <button className="btn" onClick={() => onClose(changedRef.current)}>
+                关闭
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

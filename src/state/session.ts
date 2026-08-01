@@ -4,6 +4,7 @@
  */
 
 import { getTabId } from '../lib/ids';
+import { sha256HexOfBlob } from '../lib/hash';
 import { cmpUs, wallClockNowUs, type Micros } from '../lib/time';
 import type {
   Annotation,
@@ -270,12 +271,23 @@ export class ReviewSession {
 
   // ---------- 媒体 ----------
 
-  /** 媒体失效后由用户重新选择同一文件。 */
+  /** 媒体失效后由用户重新选择同一文件；有指纹记录时强制校验。 */
   async replaceMedia(file: File): Promise<void> {
     try {
+      const expected = this.state.project?.mediaSha256;
+      if (expected) {
+        const actual = await sha256HexOfBlob(file);
+        if (actual !== expected) {
+          this.set({
+            status: 'media-invalid',
+            error: '媒体指纹不匹配：这不是该项目使用的原始文件，请重新选择。',
+          });
+          return;
+        }
+      }
       await this.adapter.replaceMediaBlob(this.projectId, file);
       if (this.state.mediaUrl) URL.revokeObjectURL(this.state.mediaUrl);
-      this.set({ mediaUrl: URL.createObjectURL(file), status: 'ready' });
+      this.set({ mediaUrl: URL.createObjectURL(file), status: 'ready', error: null });
     } catch (err) {
       this.mapError(err);
     }

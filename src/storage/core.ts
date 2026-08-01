@@ -8,6 +8,7 @@ import { cmpUs, wallClockNowUs } from '../lib/time';
 import type {
   Annotation,
   Conflict,
+  ImportRecord,
   Op,
   OpKind,
   PlaybackState,
@@ -16,6 +17,7 @@ import type {
   ProjectSnapshot,
 } from '../lib/types';
 import { PersistError } from '../lib/types';
+import type { ReviewPackage } from '../transfer/package';
 import type {
   ApplyResult,
   CreateProjectInput,
@@ -80,6 +82,10 @@ export class StorageCore implements StorageAdapter {
       for (const o of ops) await tx.del(STORES.ops, opKey(projectId, o.seq));
       const conflicts = await tx.getAllByProject<Conflict>(STORES.conflicts, projectId);
       for (const c of conflicts) await tx.del(STORES.conflicts, c.id);
+      const imports = await tx.getAll<ImportRecord>(STORES.imports);
+      for (const r of imports) {
+        if (r.projectId === projectId) await tx.del(STORES.imports, r.packageId);
+      }
     });
   }
 
@@ -124,6 +130,7 @@ export class StorageCore implements StorageAdapter {
     kind: OpKind,
     payload: unknown,
     baseRev: number | null,
+    baseOpId: string | null = null,
   ): Promise<Op> {
     return this.backend.transact([STORES.meta, STORES.ops], 'readwrite', async (tx) => {
       const meta = await this.mustMeta(tx, projectId);
@@ -132,11 +139,13 @@ export class StorageCore implements StorageAdapter {
       await tx.put(STORES.meta, projectId, meta);
       const op: Op = {
         seq,
+        opId: `${tabId}.${seq}`,
         projectId,
         tabId,
         kind,
         payload,
         baseRev,
+        baseOpId,
         state: 'pending',
         createdAtUs: wallClockNowUs(),
       };
@@ -188,6 +197,7 @@ export class StorageCore implements StorageAdapter {
     await tx.put(STORES.annotations, incoming.id, {
       ...incoming,
       rev: op.seq,
+      lastOpId: op.opId ?? incoming.lastOpId,
       updatedAtUs: wallClockNowUs(),
     });
     return { applied: true, conflict: null };
@@ -208,6 +218,7 @@ export class StorageCore implements StorageAdapter {
         ...current,
         deleted: true,
         rev: op.seq,
+        lastOpId: op.opId ?? current.lastOpId,
         updatedAtUs: wallClockNowUs(),
       });
     }
@@ -254,7 +265,19 @@ export class StorageCore implements StorageAdapter {
     payload: unknown,
     baseRev: number | null,
   ): Promise<{ op: Op } & ApplyResult> {
-    const op = await this.appendOp(projectId, tabId, kind, payload, baseRev);
+    // 记录因果基线（baseOpId），供跨机器导入时做冲突检测。
+    let baseOpId: string | null = null;
+    if (kind !== 'project.update') {
+      const id =
+        kind === 'annotation.put'
+          ? (payload as Annotation).id
+          : (payload as { id: string }).id;
+      const current = await this.backend.transact([STORES.annotations], 'readonly', (tx) =>
+        tx.get<Annotation>(STORES.annotations, id),
+      );
+      baseOpId = current?.lastOpId ?? null;
+    }
+    const op = await this.appendOp(projectId, tabId, kind, payload, baseRev, baseOpId);
     const result = await this.applyOp(op);
     return { op, ...result };
   }
@@ -352,6 +375,205 @@ export class StorageCore implements StorageAdapter {
     return this.estimateFn ? this.estimateFn() : Promise.resolve(null);
   }
 
+  // ---------- 审阅包（离线交接） ----------
+
+  private static readonly MACHINE_KEY = '__machine__';
+
+  getMachineId(): Promise<string> {
+    return this.backend.transact([STORES.meta], 'readwrite', async (tx) => {
+      const existing = await tx.get<{ value: string }>(STORES.meta, StorageCore.MACHINE_KEY);
+      if (existing) return existing.value;
+      const value = `m-${randomToken(8)}`;
+      await tx.put(STORES.meta, StorageCore.MACHINE_KEY, { value });
+      return value;
+    });
+  }
+
+  async exportProjectData(projectId: string): Promise<{
+    project: Project;
+    ops: Op[];
+    machineId: string;
+    mediaBlob: Blob | null;
+  }> {
+    await this.recover(projectId);
+    const machineId = await this.getMachineId();
+    return this.backend.transact(
+      [STORES.projects, STORES.ops, STORES.media],
+      'readonly',
+      async (tx) => {
+        const project = await tx.get<Project>(STORES.projects, projectId);
+        if (!project) throw new PersistError('unknown', `project not found: ${projectId}`);
+        const ops = (await this.opsOfProject(tx, projectId))
+          .filter((o) => o.state === 'applied')
+          .sort((a, b) => a.seq - b.seq);
+        const mediaBlob = (await tx.get<Blob>(STORES.media, projectId)) ?? null;
+        return { project, ops, machineId, mediaBlob };
+      },
+    );
+  }
+
+  prepareImport(pkg: ReviewPackage): Promise<ImportRecord> {
+    return this.backend.transact(
+      [STORES.projects, STORES.meta, STORES.imports],
+      'readwrite',
+      async (tx) => {
+        // 幂等：同一包再次导入 → 沿用既有游标继续（或已完成则由 opId 去重兜底）。
+        const existing = await tx.get<ImportRecord>(STORES.imports, pkg.packageId);
+        if (existing) return existing;
+        let createdProject = false;
+        const project = await tx.get<Project>(STORES.projects, pkg.project.id);
+        if (!project) {
+          createdProject = true;
+          await tx.put(STORES.projects, pkg.project.id, {
+            ...pkg.project,
+            mediaSha256: pkg.media.sha256 ?? undefined,
+            originMachineId: pkg.origin.machineId,
+          });
+          const meta: ProjectMeta = {
+            projectId: pkg.project.id,
+            nextOpSeq: 1,
+            // 批注 id 的全局唯一性依赖「计数器 + 随机位」；导入的项目从历史 id 推导计数器起点。
+            nextAnnotationSeq: maxAnnotationSeq(pkg.ops) + 1,
+          };
+          await tx.put(STORES.meta, pkg.project.id, meta);
+        }
+        const record: ImportRecord = {
+          packageId: pkg.packageId,
+          projectId: pkg.project.id,
+          projectName: pkg.project.name,
+          originMachineId: pkg.origin.machineId,
+          exportedAtUs: pkg.exportedAtUs,
+          totalOps: pkg.ops.length,
+          nextIndex: 0,
+          conflicts: 0,
+          createdProject,
+          status: 'in-progress',
+          updatedAtUs: wallClockNowUs(),
+        };
+        await tx.put(STORES.imports, pkg.packageId, record);
+        return record;
+      },
+    );
+  }
+
+  applyImportChunk(packageId: string, ops: Op[], nextIndex: number): Promise<Conflict[]> {
+    return this.backend.transact(
+      [STORES.meta, STORES.ops, STORES.annotations, STORES.conflicts, STORES.imports],
+      'readwrite',
+      async (tx) => {
+        const record = await tx.get<ImportRecord>(STORES.imports, packageId);
+        if (!record) throw new PersistError('unknown', `import record missing: ${packageId}`);
+        const projectId = record.projectId;
+        const meta = await this.mustMeta(tx, projectId);
+        const existing = await this.opsOfProject(tx, projectId);
+        const seen = new Set(existing.map((o) => o.opId).filter(Boolean));
+        const conflicts: Conflict[] = [];
+
+        for (const src of ops) {
+          if (src.opId && seen.has(src.opId)) continue; // 幂等去重
+          const seq = meta.nextOpSeq;
+          meta.nextOpSeq = seq + 1;
+          const op: Op = { ...src, seq, state: 'applied' };
+          if (op.kind === 'annotation.put') {
+            const conflict = await this.applyImportedPut(tx, op);
+            if (conflict) conflicts.push(conflict);
+          } else if (op.kind === 'annotation.delete') {
+            const conflict = await this.applyImportedDelete(tx, op);
+            if (conflict) conflicts.push(conflict);
+          } else if (op.kind === 'project.update') {
+            const patch = op.payload as Partial<Project> & { id: string };
+            const current = await tx.get<Project>(STORES.projects, projectId);
+            if (current && patch.name) {
+              await tx.put(STORES.projects, projectId, { ...current, name: patch.name });
+            }
+          }
+          await tx.put(STORES.ops, opKey(projectId, seq), op);
+          if (op.opId) seen.add(op.opId);
+        }
+
+        await tx.put(STORES.meta, projectId, meta);
+        await tx.put(STORES.imports, packageId, {
+          ...record,
+          nextIndex,
+          conflicts: record.conflicts + conflicts.length,
+          updatedAtUs: wallClockNowUs(),
+        });
+        return conflicts;
+      },
+    );
+  }
+
+  /** 因果规则：当前版本正是写入方基线 → 干净应用；否则生成冲突，双方版本都保留。 */
+  private async applyImportedPut(tx: LowTx, op: Op): Promise<Conflict | null> {
+    const incoming = op.payload as Annotation;
+    const current = await tx.get<Annotation>(STORES.annotations, incoming.id);
+    if (current?.lastOpId && current.lastOpId === op.opId) return null; // 已应用过
+    const baseMatches =
+      !current || current.lastOpId === undefined
+      ? !current // 本机遗留数据（无 lastOpId）一律走冲突，交人工判断
+      : current.lastOpId === (op.baseOpId ?? null);
+    if (baseMatches) {
+      await tx.put(STORES.annotations, incoming.id, {
+        ...incoming,
+        rev: op.seq,
+        lastOpId: op.opId,
+        updatedAtUs: wallClockNowUs(),
+      });
+      return null;
+    }
+    return this.recordConflict(tx, op, current ?? null, incoming);
+  }
+
+  private async applyImportedDelete(tx: LowTx, op: Op): Promise<Conflict | null> {
+    const { id } = op.payload as { id: string };
+    const current = await tx.get<Annotation>(STORES.annotations, id);
+    if (!current) return null; // 本地从未有过，无需删除
+    if (current.lastOpId && current.lastOpId === op.opId) return null;
+    const baseMatches =
+      current.lastOpId === undefined ? false : current.lastOpId === (op.baseOpId ?? null);
+    if (baseMatches) {
+      await tx.put(STORES.annotations, id, {
+        ...current,
+        deleted: true,
+        rev: op.seq,
+        lastOpId: op.opId,
+        updatedAtUs: wallClockNowUs(),
+      });
+      return null;
+    }
+    const tombstone: Annotation = { ...current, deleted: true };
+    return this.recordConflict(tx, op, current, tombstone);
+  }
+
+  finishImport(packageId: string): Promise<void> {
+    return this.backend.transact([STORES.imports], 'readwrite', async (tx) => {
+      await tx.del(STORES.imports, packageId);
+    });
+  }
+
+  getImportRecord(packageId: string): Promise<ImportRecord | null> {
+    return this.backend.transact([STORES.imports], 'readonly', async (tx) => {
+      return (await tx.get<ImportRecord>(STORES.imports, packageId)) ?? null;
+    });
+  }
+
+  listActiveImports(): Promise<ImportRecord[]> {
+    return this.backend.transact([STORES.imports], 'readonly', async (tx) => {
+      return tx.getAll<ImportRecord>(STORES.imports);
+    });
+  }
+
+  async cancelImport(packageId: string): Promise<void> {
+    const record = await this.getImportRecord(packageId);
+    if (!record) return;
+    if (record.createdProject) {
+      // 项目由本次导入创建：整体删除（含游标），不留半成品。
+      await this.deleteProject(record.projectId);
+    } else {
+      await this.finishImport(packageId);
+    }
+  }
+
   // ---------- 内部 ----------
 
   private async mustMeta(tx: LowTx, projectId: string): Promise<ProjectMeta> {
@@ -367,6 +589,17 @@ export class StorageCore implements StorageAdapter {
 
 export function opKey(projectId: string, seq: number): string {
   return `${projectId}:${seq.toString().padStart(12, '0')}`;
+}
+
+/** 从包内 op 快照中推导批注计数器起点，保证导入后新分配 id 绝不与历史冲突。 */
+export function maxAnnotationSeq(ops: Op[]): number {
+  let max = 0;
+  for (const op of ops) {
+    if (op.kind !== 'annotation.put') continue;
+    const m = /^ann_([0-9a-z]+)_/.exec((op.payload as Annotation).id);
+    if (m) max = Math.max(max, parseInt(m[1], 36));
+  }
+  return max;
 }
 
 export function wrapQuota(err: unknown): Error {

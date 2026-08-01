@@ -1,0 +1,291 @@
+import type { Annotation, AnnotationStatus } from '../model/annotations';
+import { normalizeTags, validateInterval } from '../model/annotations';
+import { createStableId } from '../model/ids';
+import type {
+  CreateProjectOperation,
+  Operation,
+  OperationPayload,
+  ProjectInfo
+} from '../model/operations';
+import type { MicrosecondString } from '../model/time';
+import { asMicrosecondString } from '../model/time';
+import { reduceOperations, type ReducedProjectState } from '../state/projectReducer';
+import { normalizeStorageError } from './errors';
+import type { StorageAdapter } from './storage/StorageAdapter';
+
+export interface NewProjectInput {
+  name: string;
+  file: File;
+  handle?: FileSystemFileHandle;
+}
+
+export interface AnnotationInput {
+  start: MicrosecondString;
+  end: MicrosecondString;
+  author: string;
+  status: AnnotationStatus;
+  tags: string[];
+  body: string;
+}
+
+export class ProjectRepository {
+  readonly clientId: string;
+  private clientLabel: string;
+  private operations: Operation[] = [];
+  private state: ReducedProjectState = reduceOperations([]);
+  private lamport = 0;
+  private commitQueue = Promise.resolve();
+  private unsubscribe: (() => void) | null = null;
+  private currentProjectId: string | null = null;
+  private listeners = new Set<() => void>();
+  private revision = 0;
+
+  constructor(
+    private readonly storage: StorageAdapter,
+    clientId: string,
+    clientLabel: string
+  ) {
+    this.clientId = clientId;
+    this.clientLabel = clientLabel;
+  }
+
+  get current(): ReducedProjectState {
+    return this.state;
+  }
+
+  get allOperations(): Operation[] {
+    return [...this.operations];
+  }
+
+  getRevision(): number {
+    return this.revision;
+  }
+
+  start(): void {
+    if (this.unsubscribe) return;
+    this.unsubscribe = this.storage.subscribe((event) => {
+      if (
+        event.type === 'operation' &&
+        event.operation &&
+        event.projectId === this.currentProjectId &&
+        event.operation.clientId !== this.clientId
+      ) {
+        void this.reloadCurrentProject().then(() => this.notify());
+      }
+    });
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  stop(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = null;
+  }
+
+  async listProjects() {
+    return this.storage.listProjects();
+  }
+
+  async createProject(input: NewProjectInput): Promise<string> {
+    const now = new Date().toISOString();
+    const projectId = createStableId('project');
+    const operationId = createStableId('operation');
+    const project: ProjectInfo = {
+      id: projectId,
+      name: input.name.trim() || input.file.name,
+      createdAt: now,
+      updatedAt: now,
+      media: {
+        kind: input.handle ? 'handle' : 'blob',
+        name: input.file.name,
+        type: input.file.type,
+        size: input.file.size,
+        lastModified: input.file.lastModified
+      }
+    };
+    const operation: CreateProjectOperation = {
+      id: operationId,
+      projectId,
+      clientId: this.clientId,
+      clientLabel: this.clientLabel,
+      lamport: this.nextLamport(0),
+      wallTime: now,
+      parents: [],
+      type: 'project.create',
+      project
+    };
+    try {
+      await this.storage.appendOperation(operation, [operationId]);
+      await this.storage.putMedia(projectId, {
+        reference: project.media,
+        blob: input.handle ? undefined : input.file,
+        handle: input.handle
+      });
+    } catch (error) {
+      throw normalizeStorageError(error);
+    }
+    await this.openProject(projectId);
+    return projectId;
+  }
+
+  async openProject(projectId: string): Promise<ReducedProjectState> {
+    this.currentProjectId = projectId;
+    return this.reloadCurrentProject();
+  }
+
+  closeProject(): void {
+    this.currentProjectId = null;
+    this.operations = [];
+    this.state = reduceOperations([]);
+    this.lamport = 0;
+  }
+
+  renameProject(name: string): Promise<void> {
+    return this.commitOperation({
+      type: 'project.rename',
+      name
+    });
+  }
+
+  setPosition(position: string): Promise<void> {
+    return this.commitOperation({
+      type: 'position.set',
+      position: asMicrosecondString(position)
+    });
+  }
+
+  addAnnotation(input: AnnotationInput): Promise<string> {
+    validateInterval(input.start, input.end);
+    const now = new Date().toISOString();
+    const id = createStableId('annotation');
+    const annotation: Annotation = {
+      id,
+      start: asMicrosecondString(input.start),
+      end: asMicrosecondString(input.end),
+      author: input.author.trim() || this.clientLabel,
+      status: input.status,
+      tags: normalizeTags(input.tags),
+      body: input.body.trim(),
+      createdAt: now,
+      updatedAt: now
+    };
+    return this.commitOperation({ type: 'annotation.add', annotation }).then(() => id);
+  }
+
+  updateAnnotation(id: string, patch: Partial<AnnotationInput>): Promise<void> {
+    return this.commitOperation(async () => {
+      const existing = this.getAnnotationOrThrow(id);
+      const next: Annotation = {
+        ...existing,
+        start: patch.start ? asMicrosecondString(patch.start) : existing.start,
+        end: patch.end ? asMicrosecondString(patch.end) : existing.end,
+        author: patch.author?.trim() || existing.author,
+        status: patch.status ?? existing.status,
+        tags: patch.tags ? normalizeTags(patch.tags) : existing.tags,
+        body: patch.body === undefined ? existing.body : patch.body.trim(),
+        updatedAt: new Date().toISOString()
+      };
+      validateInterval(next.start, next.end);
+      return { type: 'annotation.update', annotation: next };
+    });
+  }
+
+  deleteAnnotation(id: string): Promise<void> {
+    this.getAnnotationOrThrow(id);
+    return this.commitOperation({
+      type: 'annotation.delete',
+      annotationId: id,
+      at: new Date().toISOString()
+    });
+  }
+
+  resolveConflict(annotationId: string, annotation: Annotation): Promise<void> {
+    return this.commitOperation({
+      type: 'conflict.resolve',
+      annotationId,
+      annotation: { ...annotation, updatedAt: new Date().toISOString() }
+    });
+  }
+
+  getAnnotation(id: string): Annotation | null {
+    const operation = this.state.annotations.get(id);
+    if (!operation) return null;
+    if (
+      operation.type === 'annotation.add' ||
+      operation.type === 'annotation.update' ||
+      operation.type === 'conflict.resolve'
+    ) {
+      return operation.annotation;
+    }
+    return null;
+  }
+
+  getMedia() {
+    if (!this.currentProjectId) return Promise.resolve(null);
+    return this.storage.getMedia(this.currentProjectId);
+  }
+
+  async replaceMediaReference(blob: Blob | undefined, handle?: FileSystemFileHandle): Promise<void> {
+    if (!this.state.project || !this.currentProjectId) throw new Error('项目尚未打开');
+    const reference = this.state.project.media;
+    await this.storage.putMedia(this.currentProjectId, { reference, blob, handle });
+  }
+
+  private getAnnotationOrThrow(id: string): Annotation {
+    const annotation = this.getAnnotation(id);
+    if (!annotation) throw new Error(`批注不存在: ${id}`);
+    return annotation;
+  }
+
+  private async reloadCurrentProject(): Promise<ReducedProjectState> {
+    if (!this.currentProjectId) return this.state;
+    const operations = await this.storage.getOperations(this.currentProjectId);
+    this.operations = operations;
+    this.state = reduceOperations(operations);
+    this.lamport = this.state.maxLamport;
+    this.notify();
+    return this.state;
+  }
+
+  private commitOperation(factory: OperationPayload | (() => Promise<OperationPayload>)): Promise<void> {
+    this.commitQueue = this.commitQueue.then(async () => {
+      if (!this.state.project) throw new Error('项目尚未打开');
+      const payload = typeof factory === 'function' ? await factory() : factory;
+      const now = new Date().toISOString();
+      const operation = {
+        ...payload,
+        id: createStableId('operation'),
+        projectId: this.state.project.id,
+        clientId: this.clientId,
+        clientLabel: this.clientLabel,
+        lamport: this.nextLamport(this.state.maxLamport),
+        wallTime: now,
+        parents: [...this.state.headIds]
+      } as Operation;
+      try {
+        await this.storage.appendOperation(operation, [operation.id]);
+        this.operations.push(operation);
+        this.state = reduceOperations(this.operations);
+        this.lamport = this.state.maxLamport;
+        this.notify();
+      } catch (error) {
+        await this.reloadCurrentProject();
+        throw normalizeStorageError(error);
+      }
+    });
+    return this.commitQueue;
+  }
+
+  private nextLamport(currentMax: number): number {
+    this.lamport = Math.max(this.lamport, currentMax) + 1;
+    return this.lamport;
+  }
+
+  private notify(): void {
+    this.revision += 1;
+    this.listeners.forEach((listener) => listener());
+  }
+}

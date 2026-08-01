@@ -6,7 +6,7 @@
 import { STORES, type LowBackend, type LowTx } from './backend';
 
 const DB_NAME = 'field-review-desk';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 export class IdbBackend implements LowBackend {
   private db: IDBDatabase | null = null;
@@ -22,7 +22,12 @@ export class IdbBackend implements LowBackend {
         for (const name of Object.values(STORES)) {
           if (db.objectStoreNames.contains(name)) continue;
           const store = db.createObjectStore(name);
-          if (name === STORES.annotations || name === STORES.ops || name === STORES.conflicts) {
+          if (
+            name === STORES.annotations ||
+            name === STORES.ops ||
+            name === STORES.conflicts ||
+            name === STORES.approvals
+          ) {
             store.createIndex('by_project', 'projectId', { unique: false });
           }
         }

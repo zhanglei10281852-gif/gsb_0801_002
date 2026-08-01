@@ -42,7 +42,35 @@ export interface Project {
   updatedAtUs: Micros;
 }
 
-export type OpKind = 'annotation.put' | 'annotation.delete' | 'project.update';
+export type OpKind =
+  | 'annotation.put'
+  | 'annotation.delete'
+  | 'project.update'
+  | 'approval.create'
+  | 'approval.withdraw';
+
+/**
+ * 审批快照：某一时刻批注集合的不可变冻结。
+ * 冻结后的修改只能以新的 op 形成新修订；快照内容任何代码路径都不可回写，
+ * 撤回也只是追加元数据状态（approval.withdraw op），不改变冻结内容。
+ */
+export interface Approval {
+  /** 稳定标识：apr_<项目内单调序号>_<随机位>，分配后不复用。 */
+  id: string;
+  projectId: string;
+  label: string;
+  approver: string;
+  note: string;
+  createdAtUs: Micros;
+  /** 冻结点：纳入快照的最后一条 op。 */
+  headSeq: number;
+  headOpId: string | null;
+  /** 冻结时的批注全集（非删除态），内容不可变。 */
+  annotations: Annotation[];
+  status: 'active' | 'withdrawn';
+  withdrawnAtUs?: Micros;
+  withdrawnBy?: string;
+}
 
 /**
  * 操作记录（WAL 条目）。每次修改先落一条 pending 的 op，
@@ -113,12 +141,14 @@ export interface ProjectMeta {
   projectId: string;
   nextOpSeq: number;
   nextAnnotationSeq: number;
+  nextApprovalSeq?: number;
 }
 
 export interface ProjectSnapshot {
   project: Project;
   annotations: Annotation[];
   conflicts: Conflict[];
+  approvals: Approval[];
   playback: PlaybackState | null;
   lastAppliedSeq: number;
 }

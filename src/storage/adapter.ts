@@ -35,6 +35,19 @@ export interface StorageEstimate {
   quota: number;
 }
 
+/** 包谱系分析结果：共同祖先与双方分叉规模。 */
+export interface ImportLineage {
+  hasProject: boolean;
+  /** 双方共同祖先的 opId；完全没有共同历史时为 null。 */
+  ancestorOpId: string | null;
+  /** 祖先在包内 ops 数组中的下标（-1 表示无共同祖先）。 */
+  ancestorIndex: number;
+  /** 包带来的、本机没有的新 op 数（分支内容）。 */
+  incomingCount: number;
+  /** 本机领先的、包里没有的 op 数。 */
+  localOnlyCount: number;
+}
+
 export interface StorageAdapter {
   /** 打开/初始化底层存储。 */
   open(): Promise<void>;
@@ -113,4 +126,23 @@ export interface StorageAdapter {
 
   /** 取消导入：若项目由该导入创建则整体删除，不留半成品。 */
   cancelImport(packageId: string): Promise<void>;
+
+  /** 只读分析包的谱系：共同祖先、包带来的分支规模、本机领先规模。 */
+  analyzeImport(pkg: ReviewPackage): Promise<ImportLineage>;
+
+  // ---------- 审批快照 ----------
+
+  /** 冻结当前批注集合为不可变审批快照（经 op 日志，可导出/同步）。 */
+  createApproval(
+    projectId: string,
+    tabId: string,
+    input: { label: string; approver: string; note: string },
+  ): Promise<{ op: Op } & ApplyResult>;
+
+  /** 撤回审批：追加状态元数据，冻结内容保持不变，操作可追溯。 */
+  withdrawApproval(
+    projectId: string,
+    tabId: string,
+    approvalId: string,
+  ): Promise<{ op: Op } & ApplyResult>;
 }

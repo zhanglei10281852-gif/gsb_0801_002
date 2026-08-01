@@ -1,8 +1,9 @@
 /** 导入对话框：展示包来源、进度，支持暂停/继续/取消。 */
 
 import { useEffect, useRef, useState } from 'react';
+import { diffAnnotations, summarizeDiff, type DiffSummary } from '../lib/diff';
 import type { ImportRecord } from '../lib/types';
-import type { StorageAdapter } from '../storage/adapter';
+import type { ImportLineage, StorageAdapter } from '../storage/adapter';
 import { PackageImporter, type ImportProgress } from '../transfer/importer';
 import type { ReviewPackage } from '../transfer/package';
 
@@ -24,6 +25,10 @@ export function ImportDialog({ adapter, file, onClose, onOpenProject }: Props) {
   const [pkg, setPkg] = useState<ReviewPackage | null>(null);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [resumeRecord, setResumeRecord] = useState<ImportRecord | null>(null);
+  const [lineage, setLineage] = useState<ImportLineage | null>(null);
+  const [approvalDiff, setApprovalDiff] = useState<{ label: string; summary: DiffSummary } | null>(
+    null,
+  );
   const [message, setMessage] = useState<string | null>(null);
   const changedRef = useRef(false);
 
@@ -33,8 +38,12 @@ export function ImportDialog({ adapter, file, onClose, onOpenProject }: Props) {
         const text = await file.text();
         const parsed = await importer.inspect(text);
         setPkg(parsed);
-        const existing = await adapter.getImportRecord(parsed.packageId);
+        const [existing, lin] = await Promise.all([
+          adapter.getImportRecord(parsed.packageId),
+          adapter.analyzeImport(parsed),
+        ]);
         setResumeRecord(existing);
+        setLineage(lin);
         setStage('ready');
       } catch (err) {
         setMessage(err instanceof Error ? err.message : String(err));
@@ -52,6 +61,19 @@ export function ImportDialog({ adapter, file, onClose, onOpenProject }: Props) {
     });
     if (final.stage === 'done') {
       changedRef.current = true;
+      // 与已批准快照的差异（包含本机已有修改与本次合入的分支修改）
+      try {
+        const snap = await adapter.loadProject(pkg!.project.id);
+        const active = snap.approvals
+          .filter((a) => a.status === 'active')
+          .sort((a, b) => (a.createdAtUs < b.createdAtUs ? 1 : -1))[0];
+        if (active) {
+          const summary = summarizeDiff(diffAnnotations(active.annotations, snap.annotations));
+          setApprovalDiff({ label: active.label, summary });
+        }
+      } catch {
+        /* 差异提示失败不影响导入结果 */
+      }
       setStage('done');
     } else if (final.stage === 'error') {
       setMessage(final.error ?? '导入失败');
@@ -114,6 +136,19 @@ export function ImportDialog({ adapter, file, onClose, onOpenProject }: Props) {
                 不会重复写入。
               </p>
             )}
+            {lineage && !lineage.hasProject && <p className="muted">谱系：本机首次导入该项目。</p>}
+            {lineage?.hasProject && lineage.ancestorIndex < 0 && (
+              <p className="muted">谱系：未发现共同历史，包内操作将逐条与本机现状比对。</p>
+            )}
+            {lineage?.hasProject && lineage.ancestorIndex >= 0 && (
+              <p className="muted">
+                谱系：共同祖先为第 {lineage.ancestorIndex + 1} 条操作 · 本机另有{' '}
+                {lineage.localOnlyCount} 条 · 包带来 {lineage.incomingCount} 条新修改。
+                {lineage.incomingCount > 0
+                  ? '将作为分支合并：干净部分直接合入，与已批准快照或本机修改冲突的部分交由人工处理，不会覆盖当前项目。'
+                  : '包内没有本机缺失的修改，导入为空操作（幂等）。'}
+              </p>
+            )}
           </div>
         )}
 
@@ -159,6 +194,13 @@ export function ImportDialog({ adapter, file, onClose, onOpenProject }: Props) {
               </p>
             ) : (
               <p className="muted">没有产生冲突。</p>
+            )}
+            {approvalDiff && (
+              <p className={approvalDiff.summary.added + approvalDiff.summary.modified + approvalDiff.summary.removed > 0 ? 'error-text' : 'muted'}>
+                与已批准快照「{approvalDiff.label}」的差异：新增 {approvalDiff.summary.added} · 修改{' '}
+                {approvalDiff.summary.modified} · 删除 {approvalDiff.summary.removed}
+                （打开项目后可在「审批」面板查看逐条对比并跳回时间线）。
+              </p>
             )}
             <div className="actions-row">
               <button className="btn btn-primary" onClick={() => onOpenProject(pkg.project.id)}>

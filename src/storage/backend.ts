@@ -29,4 +29,5 @@ export const STORES = {
   playback: 'playback',
   meta: 'meta',
   imports: 'imports',
+  approvals: 'approvals',
 } as const;

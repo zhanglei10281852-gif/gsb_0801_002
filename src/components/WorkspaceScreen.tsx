@@ -6,6 +6,7 @@ import { secondsToUs, usToSeconds, ZERO_US, type Micros } from '../lib/time';
 import type { Annotation, Project } from '../lib/types';
 import type { StorageAdapter } from '../storage/adapter';
 import { AnnotationPanel } from './AnnotationPanel';
+import { ApprovalsPanel } from './ApprovalsPanel';
 import { ConflictPanel } from './ConflictPanel';
 import { Timeline } from './Timeline';
 import { FatalScreen, LoadingScreen, StorageFullScreen } from './common';
@@ -24,7 +25,7 @@ export function WorkspaceScreen({ adapter, project, onExit }: Props) {
   const restoredRef = useRef(false);
   const [currentUs, setCurrentUs] = useState<Micros>(ZERO_US);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [panelTab, setPanelTab] = useState<'annotations' | 'conflicts'>('annotations');
+  const [panelTab, setPanelTab] = useState<'annotations' | 'conflicts' | 'approvals'>('annotations');
   const replaceInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -188,6 +189,12 @@ export function WorkspaceScreen({ adapter, project, onExit }: Props) {
             >
               冲突（{state.conflicts.length}）
             </button>
+            <button
+              className={panelTab === 'approvals' ? 'tab tab-active' : 'tab'}
+              onClick={() => setPanelTab('approvals')}
+            >
+              审批（{state.approvals.filter((a) => a.status === 'active').length}）
+            </button>
           </div>
           {panelTab === 'annotations' ? (
             <AnnotationPanel
@@ -198,8 +205,15 @@ export function WorkspaceScreen({ adapter, project, onExit }: Props) {
               selectedId={selectedId}
               onJump={jumpToAnnotation}
             />
-          ) : (
+          ) : panelTab === 'conflicts' ? (
             <ConflictPanel session={session} conflicts={state.conflicts} />
+          ) : (
+            <ApprovalsPanel
+              session={session}
+              approvals={state.approvals}
+              current={state.annotations}
+              onJump={jumpToAnnotation}
+            />
           )}
         </aside>
       </div>

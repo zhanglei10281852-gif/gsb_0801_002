@@ -8,11 +8,13 @@
 
 import { canonicalStringify, sha256HexOfText } from '../lib/hash';
 import { isMicros, type Micros } from '../lib/time';
-import type { Annotation, MediaKind, Op, Project } from '../lib/types';
+import type { Annotation, Approval, MediaKind, Op, Project } from '../lib/types';
 import { ANNOTATION_STATUSES } from '../lib/types';
 
 export const PACKAGE_FORMAT = 'field-review-package';
-export const PACKAGE_VERSION = 1;
+/** v2 起包内可携带审批 op；v1 包（无审批）仍可导入。 */
+export const PACKAGE_VERSION = 2;
+export const SUPPORTED_PACKAGE_VERSIONS = [1, 2];
 
 export interface PackageMediaSection {
   name: string;
@@ -102,7 +104,9 @@ export async function parseAndValidatePackage(text: string): Promise<ReviewPacka
   }
   const pkg = raw as ReviewPackage;
   if (pkg?.format !== PACKAGE_FORMAT) throw new PackageError('不是本应用的审阅包文件');
-  if (pkg.version !== PACKAGE_VERSION) throw new PackageError(`不支持的包版本: ${pkg.version}`);
+  if (!SUPPORTED_PACKAGE_VERSIONS.includes(pkg.version)) {
+    throw new PackageError(`不支持的包版本: ${pkg.version}`);
+  }
   if (typeof pkg.checksum !== 'string' || typeof pkg.packageId !== 'string') {
     throw new PackageError('包缺少校验和信息');
   }
@@ -145,9 +149,25 @@ function validateOp(op: Op, index: number): void {
   if (!isMicros(op.createdAtUs)) throw new PackageError(`${at}：时间字段非法`);
   if (op.kind === 'annotation.put') {
     validateAnnotation(op.payload as Annotation, at);
-  } else if (op.kind !== 'annotation.delete' && op.kind !== 'project.update') {
+  } else if (op.kind === 'approval.create') {
+    validateApproval(op.payload as Approval, at);
+  } else if (
+    op.kind !== 'annotation.delete' &&
+    op.kind !== 'project.update' &&
+    op.kind !== 'approval.withdraw'
+  ) {
     throw new PackageError(`${at}：未知操作类型 ${op.kind}`);
   }
+}
+
+function validateApproval(a: Approval, at: string): void {
+  if (!a || typeof a.id !== 'string' || !a.id) throw new PackageError(`${at}：审批缺少 id`);
+  if (typeof a.label !== 'string' || typeof a.approver !== 'string') {
+    throw new PackageError(`${at}：审批元数据不完整`);
+  }
+  if (!isMicros(a.createdAtUs)) throw new PackageError(`${at}：审批时间字段非法`);
+  if (!Array.isArray(a.annotations)) throw new PackageError(`${at}：审批快照内容缺失`);
+  a.annotations.forEach((ann, i) => validateAnnotation(ann, `${at} 的快照第 ${i + 1} 条`));
 }
 
 function validateAnnotation(a: Annotation, at: string): void {

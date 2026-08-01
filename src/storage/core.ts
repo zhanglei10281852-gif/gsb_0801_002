@@ -7,6 +7,7 @@ import { randomToken, wallNow } from '../lib/ids';
 import { cmpUs, wallClockNowUs } from '../lib/time';
 import type {
   Annotation,
+  Approval,
   Conflict,
   ImportRecord,
   Op,
@@ -21,6 +22,7 @@ import type { ReviewPackage } from '../transfer/package';
 import type {
   ApplyResult,
   CreateProjectInput,
+  ImportLineage,
   StorageAdapter,
   StorageEstimate,
 } from './adapter';
@@ -82,6 +84,8 @@ export class StorageCore implements StorageAdapter {
       for (const o of ops) await tx.del(STORES.ops, opKey(projectId, o.seq));
       const conflicts = await tx.getAllByProject<Conflict>(STORES.conflicts, projectId);
       for (const c of conflicts) await tx.del(STORES.conflicts, c.id);
+      const approvals = await tx.getAllByProject<Approval>(STORES.approvals, projectId);
+      for (const a of approvals) await tx.del(STORES.approvals, a.id);
       const imports = await tx.getAll<ImportRecord>(STORES.imports);
       for (const r of imports) {
         if (r.projectId === projectId) await tx.del(STORES.imports, r.packageId);
@@ -96,6 +100,7 @@ export class StorageCore implements StorageAdapter {
       if (!project) throw new PersistError('unknown', `project not found: ${projectId}`);
       const anns = await tx.getAllByProject<Annotation>(STORES.annotations, projectId);
       const conflicts = await tx.getAllByProject<Conflict>(STORES.conflicts, projectId);
+      const approvals = await tx.getAllByProject<Approval>(STORES.approvals, projectId);
       const playback = (await tx.get<PlaybackState>(STORES.playback, projectId)) ?? null;
       const ops = await this.opsOfProject(tx, projectId);
       const lastAppliedSeq = ops.reduce((m, o) => (o.state === 'applied' && o.seq > m ? o.seq : m), 0);
@@ -103,6 +108,7 @@ export class StorageCore implements StorageAdapter {
         project,
         annotations: anns.filter((a) => !a.deleted).sort((x, y) => cmpUs(x.startUs, y.startUs)),
         conflicts: conflicts.filter((c) => !c.resolved),
+        approvals: approvals.sort((a, b) => cmpUs(a.createdAtUs, b.createdAtUs)),
         playback,
         lastAppliedSeq,
       };
@@ -160,7 +166,7 @@ export class StorageCore implements StorageAdapter {
    */
   async applyOp(op: Op): Promise<ApplyResult> {
     return this.backend.transact(
-      [STORES.ops, STORES.annotations, STORES.conflicts, STORES.projects],
+      [STORES.ops, STORES.annotations, STORES.conflicts, STORES.projects, STORES.approvals],
       'readwrite',
       async (tx) => {
         let result: ApplyResult = { applied: true, conflict: null };
@@ -168,6 +174,10 @@ export class StorageCore implements StorageAdapter {
           result = await this.applyAnnotationPut(tx, op);
         } else if (op.kind === 'annotation.delete') {
           result = await this.applyAnnotationDelete(tx, op);
+        } else if (op.kind === 'approval.create') {
+          await this.applyApprovalCreate(tx, op);
+        } else if (op.kind === 'approval.withdraw') {
+          await this.applyApprovalWithdraw(tx, op);
         } else if (op.kind === 'project.update') {
           const patch = op.payload as Partial<Project> & { id: string };
           const current = await tx.get<Project>(STORES.projects, op.projectId);
@@ -225,6 +235,74 @@ export class StorageCore implements StorageAdapter {
     return { applied: true, conflict: null };
   }
 
+  /** 审批创建：快照落库即冻结，之后无任何路径修改其内容。 */
+  private async applyApprovalCreate(tx: LowTx, op: Op): Promise<void> {
+    const approval = op.payload as Approval;
+    const existing = await tx.get<Approval>(STORES.approvals, approval.id);
+    if (existing) return; // 幂等（同一 op 重复送达）
+    await tx.put(STORES.approvals, approval.id, { ...approval, status: 'active' });
+  }
+
+  /** 撤回审批：只追加状态元数据，冻结内容保持原样，操作本身留在 op 日志中可追溯。 */
+  private async applyApprovalWithdraw(tx: LowTx, op: Op): Promise<void> {
+    const { id } = op.payload as { id: string };
+    const existing = await tx.get<Approval>(STORES.approvals, id);
+    if (!existing || existing.status === 'withdrawn') return;
+    await tx.put(STORES.approvals, id, {
+      ...existing,
+      status: 'withdrawn',
+      withdrawnAtUs: op.createdAtUs,
+      withdrawnBy: op.tabId,
+    });
+  }
+
+  // ---------- 审批 ----------
+
+  async createApproval(
+    projectId: string,
+    tabId: string,
+    input: { label: string; approver: string; note: string },
+  ): Promise<{ op: Op } & ApplyResult> {
+    const draft = await this.backend.transact(
+      [STORES.annotations, STORES.ops, STORES.meta],
+      'readwrite',
+      async (tx) => {
+        const anns = (await tx.getAllByProject<Annotation>(STORES.annotations, projectId)).filter(
+          (a) => !a.deleted,
+        );
+        const ops = await this.opsOfProject(tx, projectId);
+        const applied = ops.filter((o) => o.state === 'applied').sort((a, b) => a.seq - b.seq);
+        const head = applied[applied.length - 1] ?? null;
+        const meta = await this.mustMeta(tx, projectId);
+        const n = meta.nextApprovalSeq ?? 1;
+        meta.nextApprovalSeq = n + 1;
+        await tx.put(STORES.meta, projectId, meta);
+        const approval: Approval = {
+          id: `apr_${n.toString(36)}_${randomToken(4)}`,
+          projectId,
+          label: input.label,
+          approver: input.approver,
+          note: input.note,
+          createdAtUs: wallClockNowUs(),
+          headSeq: head?.seq ?? 0,
+          headOpId: head?.opId ?? null,
+          annotations: anns,
+          status: 'active',
+        };
+        return approval;
+      },
+    );
+    return this.localMutate(projectId, tabId, 'approval.create', draft, null);
+  }
+
+  withdrawApproval(
+    projectId: string,
+    tabId: string,
+    approvalId: string,
+  ): Promise<{ op: Op } & ApplyResult> {
+    return this.localMutate(projectId, tabId, 'approval.withdraw', { id: approvalId }, null);
+  }
+
   /** 写入方基线与当前版本不一致 → 并发修改，必须显式冲突而非覆盖。 */
   private isConflict(current: Annotation | undefined, op: Op): boolean {
     if (!current) {
@@ -267,7 +345,7 @@ export class StorageCore implements StorageAdapter {
   ): Promise<{ op: Op } & ApplyResult> {
     // 记录因果基线（baseOpId），供跨机器导入时做冲突检测。
     let baseOpId: string | null = null;
-    if (kind !== 'project.update') {
+    if (kind === 'annotation.put' || kind === 'annotation.delete') {
       const id =
         kind === 'annotation.put'
           ? (payload as Annotation).id
@@ -458,7 +536,7 @@ export class StorageCore implements StorageAdapter {
 
   applyImportChunk(packageId: string, ops: Op[], nextIndex: number): Promise<Conflict[]> {
     return this.backend.transact(
-      [STORES.meta, STORES.ops, STORES.annotations, STORES.conflicts, STORES.imports],
+      [STORES.meta, STORES.ops, STORES.annotations, STORES.conflicts, STORES.imports, STORES.approvals],
       'readwrite',
       async (tx) => {
         const record = await tx.get<ImportRecord>(STORES.imports, packageId);
@@ -480,6 +558,10 @@ export class StorageCore implements StorageAdapter {
           } else if (op.kind === 'annotation.delete') {
             const conflict = await this.applyImportedDelete(tx, op);
             if (conflict) conflicts.push(conflict);
+          } else if (op.kind === 'approval.create') {
+            await this.applyApprovalCreate(tx, op);
+          } else if (op.kind === 'approval.withdraw') {
+            await this.applyApprovalWithdraw(tx, op);
           } else if (op.kind === 'project.update') {
             const patch = op.payload as Partial<Project> & { id: string };
             const current = await tx.get<Project>(STORES.projects, projectId);
@@ -554,6 +636,38 @@ export class StorageCore implements StorageAdapter {
   getImportRecord(packageId: string): Promise<ImportRecord | null> {
     return this.backend.transact([STORES.imports], 'readonly', async (tx) => {
       return (await tx.get<ImportRecord>(STORES.imports, packageId)) ?? null;
+    });
+  }
+
+  /**
+   * 包谱系分析：沿 opId 找共同祖先，判断包带来的是不是一个「基于旧版本的分支」。
+   * 只读，不写任何数据。
+   */
+  analyzeImport(pkg: ReviewPackage): Promise<ImportLineage> {
+    return this.backend.transact([STORES.ops, STORES.projects], 'readonly', async (tx) => {
+      const project = await tx.get<Project>(STORES.projects, pkg.project.id);
+      const localOps = project ? await this.opsOfProject(tx, pkg.project.id) : [];
+      const localOpIds = new Set(localOps.map((o) => o.opId).filter(Boolean));
+      const pkgOpIds = new Set(pkg.ops.map((o) => o.opId));
+
+      let ancestorIndex = -1;
+      for (let i = pkg.ops.length - 1; i >= 0; i--) {
+        if (pkg.ops[i].opId && localOpIds.has(pkg.ops[i].opId)) {
+          ancestorIndex = i;
+          break;
+        }
+      }
+      const incomingCount = pkg.ops
+        .slice(ancestorIndex + 1)
+        .filter((o) => o.opId && !localOpIds.has(o.opId)).length;
+      const localOnlyCount = localOps.filter((o) => o.opId && !pkgOpIds.has(o.opId)).length;
+      return {
+        hasProject: Boolean(project),
+        ancestorOpId: ancestorIndex >= 0 ? (pkg.ops[ancestorIndex].opId ?? null) : null,
+        ancestorIndex,
+        incomingCount,
+        localOnlyCount,
+      };
     });
   }
 

@@ -9,6 +9,7 @@ import { cmpUs, wallClockNowUs, type Micros } from '../lib/time';
 import type {
   Annotation,
   AnnotationStatus,
+  Approval,
   Conflict,
   Op,
   Project,
@@ -41,6 +42,7 @@ export interface SessionState {
   project: Project | null;
   annotations: Annotation[];
   conflicts: Conflict[];
+  approvals: Approval[];
   mediaUrl: string | null;
   restoredPositionUs: Micros | null;
   tabId: string;
@@ -52,6 +54,7 @@ const initialState: SessionState = {
   project: null,
   annotations: [],
   conflicts: [],
+  approvals: [],
   mediaUrl: null,
   restoredPositionUs: null,
   tabId: getTabId(),
@@ -113,6 +116,7 @@ export class ReviewSession {
       project: snapshot.project,
       annotations: snapshot.annotations,
       conflicts: snapshot.conflicts,
+      approvals: snapshot.approvals,
       restoredPositionUs: snapshot.playback?.positionUs ?? null,
     });
   }
@@ -194,6 +198,26 @@ export class ReviewSession {
     }
   }
 
+  // ---------- 审批 ----------
+
+  async createApproval(input: { label: string; approver: string; note: string }): Promise<void> {
+    try {
+      const result = await this.adapter.createApproval(this.projectId, this.tabId, input);
+      this.ingestResult(result.op, result);
+    } catch (err) {
+      this.mapError(err);
+    }
+  }
+
+  async withdrawApproval(approvalId: string): Promise<void> {
+    try {
+      const result = await this.adapter.withdrawApproval(this.projectId, this.tabId, approvalId);
+      this.ingestResult(result.op, result);
+    } catch (err) {
+      this.mapError(err);
+    }
+  }
+
   // ---------- 冲突 ----------
 
   async resolveConflict(
@@ -266,6 +290,20 @@ export class ReviewSession {
     } else if (op.kind === 'project.update' && this.state.project) {
       const patch = op.payload as { name?: string };
       this.set({ project: { ...this.state.project, name: patch.name ?? this.state.project.name } });
+    } else if (op.kind === 'approval.create') {
+      const approval = op.payload as Approval;
+      if (!this.state.approvals.some((a) => a.id === approval.id)) {
+        this.set({ approvals: [...this.state.approvals, { ...approval, status: 'active' }] });
+      }
+    } else if (op.kind === 'approval.withdraw') {
+      const { id } = op.payload as { id: string };
+      this.set({
+        approvals: this.state.approvals.map((a) =>
+          a.id === id
+            ? { ...a, status: 'withdrawn', withdrawnAtUs: op.createdAtUs, withdrawnBy: op.tabId }
+            : a,
+        ),
+      });
     }
   }
 

@@ -1,6 +1,7 @@
-import type { Operation, ProjectInfo } from '../../model/operations';
+import type { Operation } from '../../model/operations';
 import type { MemoryStorageAdapter } from './MemoryStorageAdapter';
 import type {
+  BatchImportResult,
   ProjectRecord,
   StoredMedia,
   StorageAdapter,
@@ -10,6 +11,7 @@ import type {
 export type FaultyMethod =
   | 'init'
   | 'appendOperation'
+  | 'importOperations'
   | 'putMedia'
   | 'getMedia'
   | 'getOperations'
@@ -67,6 +69,16 @@ export class FaultyStorageAdapter implements StorageAdapter {
   async appendOperation(operation: Operation, headIds: string[]): Promise<void> {
     this.maybeFail('appendOperation');
     return this.inner.appendOperation(operation, headIds);
+  }
+
+  async importOperations(
+    projectId: string,
+    operations: Operation[],
+    onProgress?: (applied: number, total: number) => void,
+    shouldContinue?: () => boolean
+  ): Promise<BatchImportResult> {
+    this.maybeFail('importOperations');
+    return this.inner.importOperations(projectId, operations, onProgress, shouldContinue);
   }
 
   async putMedia(projectId: string, media: StoredMedia): Promise<void> {

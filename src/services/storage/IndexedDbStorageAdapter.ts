@@ -1,5 +1,6 @@
 import type { Operation } from '../../model/operations';
 import type {
+  BatchImportResult,
   ProjectRecord,
   StoredMedia,
   StorageAdapter,
@@ -158,6 +159,107 @@ export class IndexedDbStorageAdapter implements StorageAdapter {
     });
     await transactionToPromise(transaction);
     this.broadcast({ type: 'operation', projectId: operation.projectId, operation });
+  }
+
+  async importOperations(
+    projectId: string,
+    operations: Operation[],
+    onProgress?: (applied: number, total: number) => void,
+    shouldContinue?: () => boolean
+  ): Promise<BatchImportResult> {
+    const db = this.ensureDb();
+    const sorted = [...operations].sort((a, b) => {
+      if (a.lamport !== b.lamport) return a.lamport - b.lamport;
+      if (a.clientId !== b.clientId) return a.clientId.localeCompare(b.clientId);
+      return a.id.localeCompare(b.id);
+    });
+    const existingOperations = await this.getOperations(projectId);
+    const existingIds = new Set(existingOperations.map((op) => op.id));
+    const newOperations = sorted.filter((op) => !existingIds.has(op.id));
+
+    let applied = 0;
+    const headSet = new Set<string>(existingOperations.flatMap((op) => op.parents));
+    for (const op of existingOperations) headSet.delete(op.id);
+    for (const op of sorted) headSet.add(op.id);
+    for (const op of sorted) {
+      for (const parent of op.parents) headSet.delete(parent);
+    }
+
+    if (newOperations.length === 0) {
+      onProgress?.(0, 0);
+      return {
+        imported: 0,
+        skipped: sorted.length,
+        projectId,
+        headIds: Array.from(headSet).sort(),
+        total: sorted.length
+      };
+    }
+
+    const transaction = db.transaction([STORE_PROJECTS, STORE_OPERATIONS], 'readwrite');
+    const operationStore = transaction.objectStore(STORE_OPERATIONS);
+    const projectStore = transaction.objectStore(STORE_PROJECTS);
+    const previous = (await requestToPromise(
+      projectStore.get(projectId)
+    )) as ProjectRecord | undefined;
+
+    if (!previous) {
+      const createOp = sorted.find((op) => op.type === 'project.create');
+      if (!createOp || createOp.type !== 'project.create') {
+        transaction.abort();
+        throw new Error('导入包不包含项目创建操作，且本地不存在该项目');
+      }
+    }
+
+    let latestWallTime = previous?.updatedAt ?? new Date(0).toISOString();
+    let projectInfo = previous?.info;
+
+    for (const operation of sorted) {
+      if (shouldContinue && !shouldContinue()) {
+        transaction.abort();
+        const error = new Error('导入已暂停');
+        error.name = 'ImportPaused';
+        throw error;
+      }
+      if (!existingIds.has(operation.id)) {
+        operationStore.put(operation);
+        existingIds.add(operation.id);
+        applied += 1;
+        onProgress?.(applied, newOperations.length);
+      }
+      if (operation.wallTime > latestWallTime) latestWallTime = operation.wallTime;
+      if (operation.type === 'project.create') {
+        projectInfo = { ...operation.project, updatedAt: latestWallTime };
+      } else if (operation.type === 'project.rename' && projectInfo) {
+        projectInfo = { ...projectInfo, name: operation.name, updatedAt: latestWallTime };
+      }
+    }
+
+    if (!projectInfo) {
+      transaction.abort();
+      throw new Error('无法从导入包中确定项目信息');
+    }
+
+    projectStore.put({
+      info: projectInfo,
+      headIds: Array.from(headSet).sort(),
+      operationCount: (previous?.operationCount ?? 0) + applied,
+      updatedAt: latestWallTime
+    });
+
+    await transactionToPromise(transaction);
+
+    for (const operation of newOperations) {
+      this.broadcast({ type: 'operation', projectId: operation.projectId, operation });
+    }
+
+    return {
+      imported: applied,
+      skipped: sorted.length - applied,
+      projectId,
+      headIds: Array.from(headSet).sort(),
+      total: sorted.length
+    };
   }
 
   async putMedia(projectId: string, media: StoredMedia): Promise<void> {

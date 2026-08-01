@@ -3,6 +3,7 @@ import { AnnotationForm } from './components/AnnotationForm';
 import { AnnotationList } from './components/AnnotationList';
 import { ConflictPanel } from './components/ConflictPanel';
 import { MediaPlayer } from './components/MediaPlayer';
+import { PackagePanel } from './components/PackagePanel';
 import { Timeline } from './components/Timeline';
 import { useReviewStation } from './hooks/useReviewStation';
 import { pickMediaFile } from './media/mediaService';
@@ -135,6 +136,7 @@ function ReviewStation({ repository, projectName, setProjectName, pickedFile, se
               </div>
             )}
           </section>
+          <PackagePanel repository={repository} projectOpen={false} onImportComplete={() => station.refresh()} />
         </div>
       ) : (
         <div className="review-layout">
@@ -177,6 +179,7 @@ function ReviewStation({ repository, projectName, setProjectName, pickedFile, se
             <section className="panel">
               <AnnotationForm currentPosition={station.position} onSubmit={station.addAnnotation} />
             </section>
+            <PackagePanel repository={repository} projectOpen onImportComplete={() => station.refresh()} />
             <section className="panel">
               <h3>恢复操作记录</h3>
               <p className="project-meta">最近 12 条操作。每条修改在界面更新前先作为完整操作写入本地事务。</p>

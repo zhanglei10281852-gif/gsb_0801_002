@@ -1,5 +1,6 @@
 import type { Operation } from '../../model/operations';
 import type {
+  BatchImportResult,
   ProjectRecord,
   StoredMedia,
   StorageAdapter,
@@ -84,6 +85,78 @@ export class MemoryStorageAdapter implements StorageAdapter {
           };
     this.projectRecords.set(operation.projectId, nextRecord);
     this.emit({ type: 'operation', projectId: operation.projectId, operation });
+  }
+
+  async importOperations(
+    projectId: string,
+    operations: Operation[],
+    onProgress?: (applied: number, total: number) => void,
+    shouldContinue?: () => boolean
+  ): Promise<BatchImportResult> {
+    if (!this.initialized) throw new Error('存储尚未初始化');
+    const sorted = [...operations].sort((a, b) => {
+      if (a.lamport !== b.lamport) return a.lamport - b.lamport;
+      if (a.clientId !== b.clientId) return a.clientId.localeCompare(b.clientId);
+      return a.id.localeCompare(b.id);
+    });
+    const list = this.operations.get(projectId) ?? [];
+    const existingIds = new Set(list.map((op) => op.id));
+    const newOperations = sorted.filter((op) => !existingIds.has(op.id));
+
+    const existing = this.projectRecords.get(projectId);
+    if (!existing && !sorted.some((op) => op.type === 'project.create')) {
+      throw new Error('导入包不包含项目创建操作，且本地不存在该项目');
+    }
+
+    let applied = 0;
+    const snapshotList = [...list];
+    let projectInfo = existing?.info;
+    let latestWallTime = existing?.updatedAt ?? new Date(0).toISOString();
+
+    for (const operation of sorted) {
+      if (shouldContinue && !shouldContinue()) {
+        const error = new Error('导入已暂停');
+        error.name = 'ImportPaused';
+        throw error;
+      }
+      if (!existingIds.has(operation.id)) {
+        snapshotList.push(operation);
+        existingIds.add(operation.id);
+        applied += 1;
+        onProgress?.(applied, newOperations.length);
+      }
+      if (operation.wallTime > latestWallTime) latestWallTime = operation.wallTime;
+      if (operation.type === 'project.create') {
+        projectInfo = { ...operation.project, updatedAt: latestWallTime };
+      } else if (operation.type === 'project.rename' && projectInfo) {
+        projectInfo = { ...projectInfo, name: operation.name, updatedAt: latestWallTime };
+      }
+    }
+
+    if (!projectInfo) throw new Error('无法从导入包中确定项目信息');
+
+    const headSet = new Set<string>(snapshotList.flatMap((op) => op.parents));
+    for (const op of snapshotList) headSet.delete(op.id);
+
+    this.operations.set(projectId, snapshotList);
+    this.projectRecords.set(projectId, {
+      info: projectInfo,
+      headIds: Array.from(headSet).sort(),
+      operationCount: snapshotList.length,
+      updatedAt: latestWallTime
+    });
+
+    for (const operation of newOperations) {
+      this.emit({ type: 'operation', projectId: operation.projectId, operation });
+    }
+
+    return {
+      imported: applied,
+      skipped: sorted.length - applied,
+      projectId,
+      headIds: Array.from(headSet).sort(),
+      total: sorted.length
+    };
   }
 
   async putMedia(projectId: string, stored: StoredMedia): Promise<void> {

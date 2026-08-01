@@ -7,10 +7,20 @@ import type {
   OperationPayload,
   ProjectInfo
 } from '../model/operations';
+import type { MediaFingerprint, ReviewPackage } from '../model/reviewPackage';
 import type { MicrosecondString } from '../model/time';
 import { asMicrosecondString } from '../model/time';
 import { reduceOperations, type ReducedProjectState } from '../state/projectReducer';
 import { normalizeStorageError } from './errors';
+import {
+  buildReviewPackage,
+  computeHeadIds
+} from './reviewPackageService';
+import {
+  ImportControllerImpl,
+  prepareImport,
+  type ImportController
+} from './importController';
 import type { StorageAdapter } from './storage/StorageAdapter';
 
 export interface NewProjectInput {
@@ -232,6 +242,97 @@ export class ProjectRepository {
     if (!this.state.project || !this.currentProjectId) throw new Error('项目尚未打开');
     const reference = this.state.project.media;
     await this.storage.putMedia(this.currentProjectId, { reference, blob, handle });
+  }
+
+  exportPackage(mediaFingerprint: MediaFingerprint): ReviewPackage {
+    if (!this.state.project) throw new Error('项目尚未打开');
+    return buildReviewPackage({
+      clientId: this.clientId,
+      clientLabel: this.clientLabel,
+      project: {
+        id: this.state.project.id,
+        name: this.state.project.name,
+        createdAt: this.state.project.createdAt,
+        media: this.state.project.media
+      },
+      mediaFingerprint,
+      operations: this.operations
+    });
+  }
+
+  getHeadIds(): string[] {
+    return computeHeadIds(this.operations);
+  }
+
+  async previewImport(reviewPackage: ReviewPackage): Promise<{
+    targetProjectId: string;
+    newCount: number;
+    existingCount: number;
+    targetExists: boolean;
+    canImport: boolean;
+    reason?: string;
+  }> {
+    const prepared = await prepareImport({
+      reviewPackage,
+      existingProjectId: null,
+      storage: this.storage
+    });
+    const targetProjectId = prepared.targetProjectId;
+    const targetExists = prepared.targetExists;
+    const packageHasCreate = reviewPackage.operations.some((op) => op.type === 'project.create');
+    if (!targetExists && !packageHasCreate) {
+      return {
+        targetProjectId,
+        newCount: prepared.newOperations.length,
+        existingCount: prepared.existingOperations.length,
+        targetExists,
+        canImport: false,
+        reason: '本地不存在该项目，且审阅包不包含项目创建操作'
+      };
+    }
+    if (targetExists) {
+      const localMedia = this.state.project?.media;
+      const packageMedia = reviewPackage.manifest.project.media;
+      if (
+        localMedia &&
+        (localMedia.size !== packageMedia.size || localMedia.name !== packageMedia.name)
+      ) {
+        return {
+          targetProjectId,
+          newCount: prepared.newOperations.length,
+          existingCount: prepared.existingOperations.length,
+          targetExists,
+          canImport: true,
+          reason: '警告：本地项目媒体与审阅包记录的媒体名称或大小不一致，请确认是同一份素材'
+        };
+      }
+    }
+    return {
+      targetProjectId,
+      newCount: prepared.newOperations.length,
+      existingCount: prepared.existingOperations.length,
+      targetExists,
+      canImport: true
+    };
+  }
+
+  async createImportController(reviewPackage: ReviewPackage): Promise<ImportController> {
+    const prepared = await prepareImport({
+      reviewPackage,
+      existingProjectId: this.currentProjectId,
+      storage: this.storage
+    });
+    const existingIds = new Set(prepared.existingOperations.map((op) => op.id));
+    return new ImportControllerImpl(
+      this.storage,
+      reviewPackage,
+      prepared.targetProjectId,
+      existingIds
+    );
+  }
+
+  async finalizeImport(): Promise<ReducedProjectState> {
+    return this.reloadCurrentProject();
   }
 
   private getAnnotationOrThrow(id: string): Annotation {

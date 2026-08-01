@@ -1,6 +1,7 @@
 import type {
   Annotation,
   AnnotationStatus,
+  ApprovalSnapshot,
   FingerprintMatch,
   ImportRecord,
   ImportSession,
@@ -10,6 +11,7 @@ import type {
   ProjectEvent,
   ProjectMeta,
   ReviewPackage,
+  VersionDiff,
 } from "../types";
 import { createInstanceId, createStableId } from "../lib/id";
 import { compareUs, toUs } from "../lib/time";
@@ -31,6 +33,7 @@ import {
 } from "../transport/package";
 import { detectConflicts, type Conflict } from "./conflict";
 import { reduceEvents } from "./reducer";
+import { analyzeBranchMerge, diffCurrentVsSnapshot } from "./version";
 
 const APP_VERSION = "1.0.0";
 const IMPORT_BATCH_SIZE = 50;
@@ -71,6 +74,14 @@ export interface StoreState {
   error: { kind: StoreErrorKind; message: string } | null;
   /** 当前导入会话 */
   importSession: ImportSession | null;
+  /** 当前项目的审批快照 */
+  snapshots: ApprovalSnapshot[];
+  /** 当前项目最新未撤回的审批快照 */
+  currentSnapshot: ApprovalSnapshot | null;
+  /** 当前选择用于比较的快照 ID */
+  comparisonSnapshotId: string | null;
+  /** 比较结果 */
+  versionDiff: VersionDiff | null;
 }
 
 const BROADCAST_CHANNEL = "media-review-desk-sync";
@@ -107,6 +118,10 @@ export class ProjectStore {
     warning: null,
     error: null,
     importSession: null,
+    snapshots: [],
+    currentSnapshot: null,
+    comparisonSnapshotId: null,
+    versionDiff: null,
   };
 
   private listeners = new Set<Listener>();
@@ -214,6 +229,8 @@ export class ProjectStore {
       mediaName: input.file.name,
       durationUs: null,
       mediaPersisted: true,
+      lastPackageId: null,
+      baseSnapshotId: null,
       createdAt: now,
       updatedAt: now,
     };
@@ -297,6 +314,7 @@ export class ProjectStore {
     const reduced = reduceEvents(loaded.events);
     const conflicts = detectConflicts(loaded.events);
     this.currentClock = reduced.clock;
+    this.rawEventsForCurrent = loaded.events;
 
     const meta = reduced.meta ?? loaded.meta;
 
@@ -316,12 +334,20 @@ export class ProjectStore {
       mediaMissing = true;
     }
 
+    const snapshots = reduced.snapshots;
+    const currentSnapshot =
+      [...snapshots].reverse().find((s) => !s.withdrawn) ?? null;
+
     this.setState({
       project,
       conflicts,
       mediaUrl,
       mediaMissing,
       currentProjectId: meta.id,
+      snapshots,
+      currentSnapshot,
+      comparisonSnapshotId: null,
+      versionDiff: null,
     });
   }
 
@@ -334,6 +360,7 @@ export class ProjectStore {
   closeProject(): void {
     this.releaseMediaUrl();
     this.knownSeq = 0;
+    this.rawEventsForCurrent = null;
     this.setState({
       currentProjectId: null,
       project: null,
@@ -342,6 +369,10 @@ export class ProjectStore {
       mediaMissing: false,
       error: null,
       warning: null,
+      snapshots: [],
+      currentSnapshot: null,
+      comparisonSnapshotId: null,
+      versionDiff: null,
     });
   }
 
@@ -617,6 +648,85 @@ export class ProjectStore {
     this.applyLoadedProject(loaded);
   }
 
+  // ===================== 审批快照与版本比较 =====================
+
+  /**
+   * 将当前状态冻结为审批快照。快照内容不可变：后续修改只追加新事件，
+   * 形成新的修订，绝不回写已批准内容。
+   */
+  async approveSnapshot(input: {
+    name: string;
+    approver: string;
+    note?: string;
+  }): Promise<string> {
+    if (!this.state.currentProjectId || !this.state.project) {
+      throw new Error("没有打开的项目");
+    }
+    const snapshotId = createStableId();
+    // tipEventId 使用最后一条已落盘事件的 ID；快照状态 = 该事件的因果祖先
+    const loaded = await this.adapter.loadProject(this.state.currentProjectId);
+    const tipEvent = [...loaded.events].sort((a, b) => b.seq - a.seq)[0];
+    if (!tipEvent) throw new Error("项目尚无事件，无法创建快照");
+
+    const now = Date.now();
+    const event: ProjectEvent = {
+      ...this.nextEventBase(now),
+      type: "snapshot-approved",
+      snapshotId,
+      name: input.name.trim() || `审批 ${new Date(now).toLocaleString()}`,
+      approver: input.approver.trim() || "复核负责人",
+      note: input.note?.trim() ?? "",
+      tipEventId: tipEvent.id,
+      approvedAt: now,
+    };
+    await this.appendAndApply(event);
+
+    // 更新项目的 baseSnapshotId
+    const metaEvent: ProjectEvent = {
+      ...this.nextEventBase(Date.now()),
+      type: "project-meta-updated",
+      changes: { baseSnapshotId: snapshotId },
+    };
+    await this.appendAndApply(metaEvent);
+    return snapshotId;
+  }
+
+  /** 撤回审批：快照记录保留，但标记为已撤回 */
+  async withdrawSnapshot(snapshotId: string, reason: string): Promise<void> {
+    const event: ProjectEvent = {
+      ...this.nextEventBase(Date.now()),
+      type: "snapshot-withdrawn",
+      snapshotId,
+      reason: reason.trim() || "撤回审批",
+      withdrawnAt: Date.now(),
+    };
+    await this.appendAndApply(event);
+  }
+
+  /** 比较当前修订与指定快照，返回差异（微秒定位） */
+  compareWithSnapshot(snapshotId: string): VersionDiff | null {
+    if (!this.state.currentProjectId || !this.state.project) return null;
+    const snap = this.state.snapshots.find((s) => s.snapshotId === snapshotId);
+    if (!snap) return null;
+    const diff = diffCurrentVsSnapshot(
+      this.rawEventsForCurrent ?? [],
+      snap.tipEventId,
+      snap.name,
+    );
+    this.setState({
+      comparisonSnapshotId: snapshotId,
+      versionDiff: diff,
+    });
+    return diff;
+  }
+
+  clearComparison(): void {
+    this.setState({ comparisonSnapshotId: null, versionDiff: null });
+  }
+
+  /** 仅供内部：缓存当前项目的原始事件，供版本比较使用 */
+  private rawEventsForCurrent: ProjectEvent[] | null = null;
+
   /** 仅供测试：关闭广播通道 */
   _shutdownChannel(): void {
     this.channel?.close();
@@ -629,14 +739,18 @@ export class ProjectStore {
    * 导出当前项目为审阅包（不含媒体本体）。
    * @param onProgress 计算媒体指纹的进度回调（0..1，受限于 arrayBuffer 读取，可能直接跳到 1）
    */
-  async exportCurrentPackage(onProgress?: (ratio: number) => void): Promise<ReviewPackage> {
+  async exportCurrentPackage(
+    onProgress?: (ratio: number) => void,
+  ): Promise<ReviewPackage> {
     if (!this.state.currentProjectId || !this.state.project) {
       throw new Error("没有打开的项目，无法导出");
     }
     const projectId = this.state.currentProjectId;
     const loaded = await this.adapter.loadProject(projectId);
     if (!loaded.media) {
-      throw new Error("媒体文件未持久化，无法计算指纹；请先重新链接媒体文件后再导出。");
+      throw new Error(
+        "媒体文件未持久化，无法计算指纹；请先重新链接媒体文件后再导出。",
+      );
     }
     onProgress?.(0.2);
     const mediaFingerprint = await computeMediaFingerprint(loaded.media, {
@@ -646,6 +760,10 @@ export class ProjectStore {
     onProgress?.(0.9);
     const pkg = await buildPackage({
       packageId: createStableId(),
+      parentPackageId: this.state.project.meta.lastPackageId,
+      baseSnapshotId:
+        this.state.currentSnapshot?.snapshotId ??
+        this.state.project.meta.baseSnapshotId,
       source: {
         instanceId: this.instanceId,
         appVersion: APP_VERSION,
@@ -656,11 +774,25 @@ export class ProjectStore {
       events: loaded.events,
     });
     onProgress?.(1);
+
+    // 记录谱系：本次导出成为本项目的最新包
+    await this.adapter.updateMeta(projectId, { lastPackageId: pkg.packageId });
+    await this.refreshProjectList();
+    if (this.state.project) {
+      this.setState({
+        project: {
+          ...this.state.project,
+          meta: { ...this.state.project.meta, lastPackageId: pkg.packageId },
+        },
+      });
+    }
     return pkg;
   }
 
   /** 导出并触发浏览器下载 */
-  async downloadCurrentPackage(onProgress?: (ratio: number) => void): Promise<void> {
+  async downloadCurrentPackage(
+    onProgress?: (ratio: number) => void,
+  ): Promise<void> {
     const pkg = await this.exportCurrentPackage(onProgress);
     const fileName = safePackageFileName(pkg.project.name);
     downloadJson(pkg, fileName);
@@ -672,7 +804,9 @@ export class ProjectStore {
    * 解析并校验审阅包文件，返回摘要但不写入任何数据。
    * 校验失败会抛出 PackageValidationError。
    */
-  async inspectPackageFile(file: File): Promise<{ summary: PackageSummary; pkg: ReviewPackage }> {
+  async inspectPackageFile(
+    file: File,
+  ): Promise<{ summary: PackageSummary; pkg: ReviewPackage }> {
     const text = await file.text();
     return parseAndVerifyPackage(text);
   }
@@ -686,6 +820,8 @@ export class ProjectStore {
     return {
       status: "verifying",
       packageId: pkg.packageId,
+      parentPackageId: pkg.parentPackageId,
+      baseSnapshotId: pkg.baseSnapshotId,
       source: summary.source,
       projectName: summary.project.name,
       projectId: summary.project.id,
@@ -696,6 +832,7 @@ export class ProjectStore {
       conflicts: [],
       error: null,
       isNewProject,
+      branchAnalysis: null,
     };
   }
 
@@ -704,7 +841,10 @@ export class ProjectStore {
    * 流程：校验 -> 幂等检查 -> 确定目标项目 -> 指纹匹配 -> 批量写入 -> 冲突检测。
    * 包损坏时在写入前抛出，不留下任何数据。
    */
-  async startImport(pkg: ReviewPackage, summary: PackageSummary): Promise<void> {
+  async startImport(
+    pkg: ReviewPackage,
+    summary: PackageSummary,
+  ): Promise<void> {
     this.importAbort = false;
     this.importPkg = pkg;
 
@@ -714,6 +854,8 @@ export class ProjectStore {
       const session: ImportSession = {
         status: "done",
         packageId: pkg.packageId,
+        parentPackageId: pkg.parentPackageId,
+        baseSnapshotId: pkg.baseSnapshotId,
         source: summary.source,
         projectName: summary.project.name,
         projectId: existing.projectId,
@@ -724,6 +866,7 @@ export class ProjectStore {
         conflicts: [],
         error: null,
         isNewProject: false,
+        branchAnalysis: null,
       };
       this.setState({ importSession: session });
       await this.refreshProjectList();
@@ -731,8 +874,15 @@ export class ProjectStore {
     }
 
     // 确定目标项目是否已存在
-    const projectExists = this.state.projectList.some((p) => p.id === pkg.project.id);
-    const session = this.emptyImportSession(pkg, summary, !projectExists, "no-local-media");
+    const projectExists = this.state.projectList.some(
+      (p) => p.id === pkg.project.id,
+    );
+    const session = this.emptyImportSession(
+      pkg,
+      summary,
+      !projectExists,
+      "no-local-media",
+    );
     this.setState({ importSession: session });
 
     // 指纹匹配：若目标项目已有媒体则比对
@@ -756,6 +906,28 @@ export class ProjectStore {
       }
     }
     session.fingerprintMatch = fingerprintMatch;
+
+    // 分支分析：若目标项目已存在，识别共同祖先与分叉
+    if (projectExists) {
+      try {
+        const loaded = await this.adapter.loadProject(pkg.project.id);
+        const reduced = reduceEvents(loaded.events);
+        const snapshotTipMap = new Map<string, string>();
+        for (const s of reduced.snapshots) {
+          snapshotTipMap.set(s.snapshotId, s.tipEventId);
+        }
+        const currentSnapshot =
+          [...reduced.snapshots].reverse().find((s) => !s.withdrawn) ?? null;
+        session.branchAnalysis = analyzeBranchMerge(loaded.events, pkg.events, {
+          baseSnapshotId: pkg.baseSnapshotId,
+          currentSnapshotId: currentSnapshot?.snapshotId ?? null,
+          snapshotTipBySnapshotId: snapshotTipMap,
+        });
+      } catch {
+        // 分析失败不阻断导入
+      }
+    }
+
     session.status = "awaiting-media";
     this.setState({ importSession: { ...session } });
   }
@@ -765,7 +937,8 @@ export class ProjectStore {
     const pkg = this.importPkg;
     const session = this.state.importSession;
     if (!pkg || !session) return;
-    if (session.status !== "awaiting-media" && session.status !== "paused") return;
+    if (session.status !== "awaiting-media" && session.status !== "paused")
+      return;
 
     this.importAbort = false;
     session.status = "importing";
@@ -781,9 +954,13 @@ export class ProjectStore {
         const meta: ProjectMeta = {
           ...pkg.project,
           mediaPersisted: false,
+          lastPackageId: pkg.packageId,
+          baseSnapshotId: pkg.baseSnapshotId,
           updatedAt: Date.now(),
         };
-        const createEvent = pkg.events.find((e) => e.type === "project-created");
+        const createEvent = pkg.events.find(
+          (e) => e.type === "project-created",
+        );
         if (createEvent) {
           await this.adapter.createProject(meta, createEvent, null);
         } else {
@@ -806,7 +983,12 @@ export class ProjectStore {
 
       if (this.importAbort) {
         // 用户暂停：保留进度记录，等待 resume
-        await this.persistImportRecord(pkg, projectId, session.appliedEvents, "paused");
+        await this.persistImportRecord(
+          pkg,
+          projectId,
+          session.appliedEvents,
+          "paused",
+        );
         session.status = "paused";
         this.setState({ importSession: { ...session } });
         return;
@@ -823,7 +1005,13 @@ export class ProjectStore {
       );
 
       this.knownSeq = loaded.events.reduce((m, e) => Math.max(m, e.seq), 0);
-      this.currentClock = reduceEvents(loaded.events).clock;
+      const reduced = reduceEvents(loaded.events);
+      this.currentClock = reduced.clock;
+      // 记录谱系：导入的包成为本项目已知的最新包
+      await this.adapter.updateMeta(projectId, {
+        lastPackageId: pkg.packageId,
+        baseSnapshotId: reduced.meta?.baseSnapshotId ?? null,
+      });
       await this.refreshProjectList();
 
       if (conflicts.length > 0) {
@@ -839,7 +1027,8 @@ export class ProjectStore {
         this.setState({ importSession: { ...session }, conflicts: [] });
         // 若导入的正是当前打开的项目，刷新其状态
         if (this.state.currentProjectId === projectId) {
-          this.applyLoadedProject(loaded);
+          const reloaded = await this.adapter.loadProject(projectId);
+          this.applyLoadedProject(reloaded);
         }
         this.broadcast({
           type: "project-changed",
@@ -869,7 +1058,10 @@ export class ProjectStore {
    * 分批写入包内新事件，支持暂停。每批原子写入，失败则整批回滚。
    * 通过事件 ID 去重，保证幂等。
    */
-  private async runImportBatches(pkg: ReviewPackage, projectId: string): Promise<void> {
+  private async runImportBatches(
+    pkg: ReviewPackage,
+    projectId: string,
+  ): Promise<void> {
     const session = this.state.importSession;
     if (!session) return;
 
@@ -947,14 +1139,19 @@ export class ProjectStore {
   async provideImportMedia(file: File): Promise<"match" | "mismatch"> {
     const session = this.state.importSession;
     if (!session || !session.fingerprint) return "mismatch";
-    const fp = await computeMediaFingerprint(file, { name: file.name, type: file.type });
+    const fp = await computeMediaFingerprint(file, {
+      name: file.name,
+      type: file.type,
+    });
     if (!fingerprintMatches(fp, session.fingerprint)) {
       session.fingerprintMatch = "mismatch";
       this.setState({ importSession: { ...session } });
       return "mismatch";
     }
     // 项目可能已创建（暂停后续传时），也可能尚未创建
-    const projectExists = this.state.projectList.some((p) => p.id === session.projectId);
+    const projectExists = this.state.projectList.some(
+      (p) => p.id === session.projectId,
+    );
     if (projectExists) {
       await this.adapter.putMedia(session.projectId!, file);
     }

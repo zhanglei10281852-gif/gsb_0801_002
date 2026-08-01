@@ -38,6 +38,10 @@ export interface ProjectMeta {
   durationUs: Microseconds | null;
   /** 媒体 Blob 是否已成功持久化；false 表示刷新后会进入媒体失效态 */
   mediaPersisted: boolean;
+  /** 最近一次导入或导出的包 ID（谱系链），用于分支共同祖先识别 */
+  lastPackageId: string | null;
+  /** 当前项目所基于的已批准快照 ID */
+  baseSnapshotId: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -60,7 +64,9 @@ export type ProjectEvent =
   | AnnotationDeletedEvent
   | PlaybackMovedEvent
   | ProjectMetaUpdatedEvent
-  | ConflictResolvedEvent;
+  | ConflictResolvedEvent
+  | SnapshotApprovedEvent
+  | SnapshotWithdrawnEvent;
 
 interface EventBase {
   /** 事件唯一 ID */
@@ -115,7 +121,16 @@ export interface PlaybackMovedEvent extends EventBase {
 
 export interface ProjectMetaUpdatedEvent extends EventBase {
   type: "project-meta-updated";
-  changes: Partial<Pick<ProjectMeta, "name" | "durationUs" | "mediaPersisted">>;
+  changes: Partial<
+    Pick<
+      ProjectMeta,
+      | "name"
+      | "durationUs"
+      | "mediaPersisted"
+      | "lastPackageId"
+      | "baseSnapshotId"
+    >
+  >;
 }
 
 export interface ConflictResolvedEvent extends EventBase {
@@ -126,6 +141,84 @@ export interface ConflictResolvedEvent extends EventBase {
   keptEventId: string;
   /** 被丢弃的事件 ID 列表 */
   droppedEventIds: string[];
+}
+
+/**
+ * 审批快照事件：将某个时间点的状态冻结为可追溯快照。
+ * 快照内容不可变——后续修改只追加新事件，形成新的修订，绝不回写。
+ */
+export interface SnapshotApprovedEvent extends EventBase {
+  type: "snapshot-approved";
+  /** 快照稳定标识 */
+  snapshotId: string;
+  name: string;
+  approver: string;
+  note: string;
+  /** 快照边界：该事件 ID 所代表的状态尖端（含其所有因果祖先） */
+  tipEventId: string;
+  approvedAt: number;
+}
+
+/** 撤回审批：快照记录本身保留，但标记为已撤回 */
+export interface SnapshotWithdrawnEvent extends EventBase {
+  type: "snapshot-withdrawn";
+  snapshotId: string;
+  reason: string;
+  withdrawnAt: number;
+}
+
+/** 由事件流推导得到的审批快照 */
+export interface ApprovalSnapshot {
+  snapshotId: string;
+  name: string;
+  approver: string;
+  note: string;
+  tipEventId: string;
+  approvedAt: number;
+  withdrawn: boolean;
+  withdrawnReason?: string;
+  withdrawnAt?: number;
+}
+
+/** 版本比较中单个批注的差异 */
+export interface AnnotationDiff {
+  annotationId: string;
+  kind: "added" | "removed" | "modified";
+  /** 修改时的旧值（added 时为 null） */
+  before: Annotation | null;
+  /** 修改时的新值（removed 时为 null） */
+  after: Annotation | null;
+  /** 发生变化的字段名 */
+  changedFields: string[];
+}
+
+export interface VersionDiff {
+  fromLabel: string;
+  toLabel: string;
+  added: Annotation[];
+  removed: Annotation[];
+  modified: AnnotationDiff[];
+  /** 差异覆盖的时间区间（微秒），用于在时间线上高亮 */
+  affectedRangeStartUs: Microseconds | null;
+  affectedRangeEndUs: Microseconds | null;
+}
+
+/** 分支合并分析结果 */
+export interface BranchMergeAnalysis {
+  /** 共同祖先事件 ID（本地与包都包含的最新事件） */
+  commonAncestorEventId: string | null;
+  /** 共同祖先对应的已批准快照 ID（若有） */
+  commonAncestorSnapshotId: string | null;
+  /** 包基于的快照 ID */
+  baseSnapshotId: string | null;
+  /** 当前项目最新已批准快照 ID */
+  currentSnapshotId: string | null;
+  /** 是否为基于旧版本的分支（而非快进合并） */
+  isBranch: boolean;
+  /** 传入分支相对共同祖先新增的批注差异 */
+  incomingDiff: VersionDiff | null;
+  /** 当前项目相对共同祖先新增的批注差异 */
+  localDiff: VersionDiff | null;
 }
 
 /** 存储适配器向 UI 暴露的加载结果 */
@@ -172,6 +265,10 @@ export interface ReviewPackagePayload {
   formatVersion: number;
   /** 包的稳定 ID，用于幂等导入与断点续传 */
   packageId: string;
+  /** 本包所基于的上一个包 ID（谱系链首端为 null） */
+  parentPackageId: string | null;
+  /** 导出时项目所基于的已批准快照 ID（若有） */
+  baseSnapshotId: string | null;
   source: PackageSource;
   project: ProjectMeta;
   mediaFingerprint: MediaFingerprint;
@@ -221,6 +318,7 @@ export interface ImportRecord {
 export interface ImportSession {
   status: ImportStatus;
   packageId: string;
+  parentPackageId: string | null;
   source: PackageSource | null;
   projectName: string;
   projectId: string | null;
@@ -231,4 +329,7 @@ export interface ImportSession {
   conflicts: import("./store/conflict").Conflict[];
   error: string | null;
   isNewProject: boolean;
+  /** 分支合并分析（旧版本包导入时计算） */
+  branchAnalysis: BranchMergeAnalysis | null;
+  baseSnapshotId: string | null;
 }

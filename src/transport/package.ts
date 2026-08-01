@@ -13,7 +13,7 @@ import type {
 } from '../types';
 
 export const PACKAGE_FORMAT = 'media-review-package' as const;
-export const PACKAGE_FORMAT_VERSION = 1;
+export const PACKAGE_FORMAT_VERSION = 2;
 
 export class PackageValidationError extends Error {
   constructor(message: string) {
@@ -86,6 +86,8 @@ export function fingerprintMatches(a: MediaFingerprint | null, b: MediaFingerpri
 
 export interface BuildPackageInput {
   packageId: string;
+  parentPackageId: string | null;
+  baseSnapshotId: string | null;
   source: {
     instanceId: string;
     appVersion: string;
@@ -102,6 +104,8 @@ export async function buildPackage(input: BuildPackageInput): Promise<ReviewPack
     format: PACKAGE_FORMAT,
     formatVersion: PACKAGE_FORMAT_VERSION,
     packageId: input.packageId,
+    parentPackageId: input.parentPackageId,
+    baseSnapshotId: input.baseSnapshotId,
     source: {
       instanceId: input.source.instanceId,
       exportedAt: Date.now(),
@@ -147,9 +151,9 @@ export async function parseAndVerifyPackage(text: string): Promise<{
   if (obj.format !== PACKAGE_FORMAT) {
     throw new PackageValidationError(`无法识别的包格式：${String(obj.format)}`);
   }
-  if (obj.formatVersion !== PACKAGE_FORMAT_VERSION) {
+  if (obj.formatVersion !== 1 && obj.formatVersion !== PACKAGE_FORMAT_VERSION) {
     throw new PackageValidationError(
-      `不支持的包版本：${String(obj.formatVersion)}（当前支持 ${PACKAGE_FORMAT_VERSION}）`,
+      `不支持的包版本：${String(obj.formatVersion)}（当前支持 1 与 ${PACKAGE_FORMAT_VERSION}）`,
     );
   }
   if (!obj.packageId || typeof obj.packageId !== 'string') {
@@ -171,14 +175,21 @@ export async function parseAndVerifyPackage(text: string): Promise<{
     throw new PackageValidationError('包缺少校验和，文件可能已损坏');
   }
 
-  // 校验 checksum
-  const { checksum, ...payload } = obj as ReviewPackage;
-  const expected = await sha256Text(canonicalJson(payload));
+  // 先校验 checksum（基于原始载荷，不做字段补齐）
+  const { checksum, ...rawPayload } = obj as ReviewPackage;
+  const expected = await sha256Text(canonicalJson(rawPayload));
   if (expected.toLowerCase() !== checksum.toLowerCase()) {
     throw new PackageValidationError(
       '审阅包校验和不匹配，文件可能已损坏或被篡改。已中止导入，未写入任何数据。',
     );
   }
+
+  // 兼容 v1：补齐谱系字段与项目元数据新字段
+  if (obj.parentPackageId === undefined) obj.parentPackageId = null;
+  if (obj.baseSnapshotId === undefined) obj.baseSnapshotId = null;
+  const project = obj.project as unknown as Record<string, unknown>;
+  if (project.lastPackageId === undefined) project.lastPackageId = null;
+  if (project.baseSnapshotId === undefined) project.baseSnapshotId = null;
 
   const pkg = obj as ReviewPackage;
   const summary: PackageSummary = {

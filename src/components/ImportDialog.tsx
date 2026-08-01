@@ -142,6 +142,27 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
             )}
           </section>
 
+          {session.branchAnalysis && session.branchAnalysis.isBranch && (
+            <section className="import-branch card-inner">
+              <h3>分支合并</h3>
+              <p className="muted small">
+                该包基于较旧版本制作，与当前项目存在分叉。系统已识别共同祖先，将以
+                <strong>分支合并</strong>方式导入，不会覆盖当前项目，冲突需人工处理。
+              </p>
+              {session.branchAnalysis.commonAncestorSnapshotId && (
+                <p className="small">
+                  共同祖先快照：<code>{session.branchAnalysis.commonAncestorSnapshotId.slice(0, 8)}</code>
+                </p>
+              )}
+              {session.branchAnalysis.incomingDiff && (
+                <DiffSummary label="传入分支变更" diff={session.branchAnalysis.incomingDiff} />
+              )}
+              {session.branchAnalysis.localDiff && (
+                <DiffSummary label="本地修订变更" diff={session.branchAnalysis.localDiff} />
+              )}
+            </section>
+          )}
+
           {(session.status === 'importing' ||
             session.status === 'paused' ||
             session.status === 'conflicts') && (
@@ -250,4 +271,17 @@ function FingerprintBadge({ match }: { match: string }) {
     default:
       return <span className="badge badge-muted">新项目，需选择媒体</span>;
   }
+}
+
+function DiffSummary({ label, diff }: { label: string; diff: import('../types').VersionDiff }) {
+  const total = diff.added.length + diff.removed.length + diff.modified.length;
+  return (
+    <div className="diff-summary">
+      <strong>{label}</strong>
+      <span className="muted small">
+        {' '}
+        · 新增 {diff.added.length}，修改 {diff.modified.length}，删除 {diff.removed.length}（共 {total}）
+      </span>
+    </div>
+  );
 }

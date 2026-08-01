@@ -3,6 +3,7 @@ import { MediaPlayer } from './MediaPlayer';
 import { Timeline } from './Timeline';
 import { AnnotationEditor } from './AnnotationEditor';
 import { AnnotationList } from './AnnotationList';
+import { VersionsPanel } from './VersionsPanel';
 import { MediaMissingState, ProcessingOverlay } from './StatusStates';
 
 export function ProjectWorkspace() {
@@ -29,11 +30,17 @@ export function ProjectWorkspace() {
               {project.meta.mediaPersisted ? '' : ' · 媒体未持久化'}
             </p>
           </div>
+          {state.currentSnapshot && (
+            <div className="head-snapshot">
+              <span className="badge badge-ok">已批准：{state.currentSnapshot.name}</span>
+            </div>
+          )}
         </div>
 
         <MediaPlayer />
         <Timeline />
         <AnnotationEditor />
+        <VersionsPanel />
       </div>
 
       <aside className="workspace-side">

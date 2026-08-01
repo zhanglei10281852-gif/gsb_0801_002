@@ -8,7 +8,7 @@ import {
   PackageValidationError,
   parseAndVerifyPackage,
 } from '../transport/package';
-import type { ReviewPackage } from '../types';
+import type { FullReviewPackage, ReviewPackage } from '../types';
 
 const MEDIA_BYTES = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).buffer;
 
@@ -20,7 +20,7 @@ async function makeMachine(adapter: MemoryStorageAdapter): Promise<{
   store: ProjectStore;
   projectId: string;
   annotationId: string;
-  pkg: ReviewPackage;
+  pkg: FullReviewPackage;
 }> {
   const store = new ProjectStore(adapter);
   store._shutdownChannel();
@@ -79,6 +79,60 @@ describe('审阅包格式与校验', () => {
     const a = canonicalJson({ b: 1, a: 2 });
     const b = canonicalJson({ a: 2, b: 1 });
     expect(a).toBe(b);
+  });
+
+  it('向后兼容 v1/v2 完整包（无 packageKind/谱系字段时自动补齐）', async () => {
+    // 构造一个最小的 v1 风格载荷并计算校验和
+    const v1Payload = {
+      format: 'media-review-package',
+      formatVersion: 1,
+      packageId: 'legacy-pkg-1',
+      source: {
+        instanceId: 'win-old',
+        exportedAt: Date.now(),
+        appVersion: '0.9.0',
+        projectName: '旧项目',
+      },
+      project: {
+        id: 'proj-old',
+        name: '旧项目',
+        mediaKind: 'video',
+        mediaName: 'old.mp4',
+        durationUs: '1000000',
+        mediaPersisted: false,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      mediaFingerprint: {
+        algorithm: 'sha256',
+        hash: 'a'.repeat(64),
+        size: 10,
+        name: 'old.mp4',
+        type: 'video/mp4',
+      },
+      events: [],
+    };
+    const checksum = Array.from(
+      new Uint8Array(
+        await crypto.subtle.digest(
+          'SHA-256',
+          new TextEncoder().encode(canonicalJson(v1Payload)),
+        ),
+      ),
+    )
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+
+    const { pkg, summary } = await parseAndVerifyPackage(
+      JSON.stringify({ ...v1Payload, checksum }),
+    );
+    expect(pkg.packageKind).toBe('full');
+    expect(pkg.formatVersion).toBe(3);
+    expect(pkg.parentPackageId).toBeNull();
+    expect(pkg.baseSnapshotId).toBeNull();
+    expect((pkg as FullReviewPackage).derivedFromRedactedPackageId).toBeNull();
+    expect(summary.eventCount).toBe(0);
+    expect(summary.packageKind).toBe('full');
   });
 });
 

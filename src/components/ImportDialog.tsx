@@ -46,8 +46,8 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
           </header>
           <div className="modal-body">
             <p className="muted">
-              审阅包（<code>.mrpack.json</code>）包含项目元数据、媒体指纹和完整操作记录，但
-              <strong>不包含媒体本体</strong>。导入后可能需要重新选择对应的本地媒体文件。
+              审阅包（<code>.mrpack.json</code>）包含项目元数据与媒体指纹，但
+              <strong>不包含媒体本体</strong>。完整包含操作记录；脱敏包含快照批注但作者已匿名。导入后可能需要重新选择对应的本地媒体文件。
             </p>
             <label className="btn btn-primary btn-block">
               选择审阅包文件
@@ -88,11 +88,43 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
         </header>
 
         <div className="modal-body">
+          {session.isExternalFeedback && (
+            <section className="import-feedback-banner card-inner">
+              <h3>外部反馈</h3>
+              <p className="muted small">
+                该包被识别为基于审批快照
+                {session.feedbackBaseSnapshotId ? (
+                  <code> {session.feedbackBaseSnapshotId.slice(0, 8)}</code>
+                ) : null}{' '}
+                的外部反馈。系统将只合并外部审阅人新增/修改的批注，
+                <strong>不会改动已批准快照</strong>。
+              </p>
+            </section>
+          )}
+
+          {session.packageKind === 'redacted' && (
+            <section className="import-redacted-notice card-inner">
+              <h3>脱敏审阅包</h3>
+              <p className="muted small">
+                这是一个从审批快照派生的脱敏包，<strong>不含媒体本体</strong>，
+                内部作者已匿名化。导入后将创建一个独立的外部审阅项目，你可以链接自己持有的媒体副本并添加批注。
+              </p>
+            </section>
+          )}
+
           <section className="import-source card-inner">
             <h3>包来源</h3>
             <dl className="source-grid">
               <dt>项目名称</dt>
               <dd>{session.projectName}</dd>
+              <dt>包类型</dt>
+              <dd>
+                {session.packageKind === 'redacted' ? (
+                  <span className="badge badge-warn">脱敏包</span>
+                ) : (
+                  <span className="badge badge-muted">完整包</span>
+                )}
+              </dd>
               <dt>来源窗口</dt>
               <dd title={session.source?.instanceId}>
                 …{session.source?.instanceId.slice(-8)}
@@ -101,8 +133,12 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
               <dd>
                 {session.source ? new Date(session.source.exportedAt).toLocaleString() : '-'}
               </dd>
-              <dt>操作记录</dt>
-              <dd>{session.totalEvents} 条事件</dd>
+              <dt>{session.packageKind === 'redacted' ? '批注数' : '操作记录'}</dt>
+              <dd>
+                {session.packageKind === 'redacted'
+                  ? `${session.redactedAnnotations?.length ?? 0} 条快照批注`
+                  : `${session.totalEvents} 条事件`}
+              </dd>
               <dt>包 ID</dt>
               <dd className="mono small">{session.packageId.slice(0, 13)}…</dd>
             </dl>
@@ -201,7 +237,11 @@ export function ImportDialog({ onClose }: { onClose: () => void }) {
               className="btn btn-primary"
               onClick={() => void store.confirmImport()}
             >
-              {session.isNewProject ? '创建项目并合并' : '开始合并'}
+              {session.packageKind === 'redacted'
+                ? '创建外部审阅项目'
+                : session.isNewProject
+                  ? '创建项目并合并'
+                  : '开始合并'}
             </button>
           )}
           {session.status === 'importing' && (

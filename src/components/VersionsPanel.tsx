@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { useStore, useStoreState } from '../store/context';
 import { formatTimecode } from '../lib/time';
 import type { VersionDiff } from '../types';
+import { RedactedExportDialog } from './RedactedExportDialog';
 
-/** 版本面板：审批快照、撤回、版本比较 */
+/** 版本面板：审批快照、撤回、版本比较、脱敏导出 */
 export function VersionsPanel() {
   const store = useStore();
   const state = useStoreState();
@@ -16,6 +17,7 @@ export function VersionsPanel() {
   const [note, setNote] = useState('');
   const [withdrawingId, setWithdrawingId] = useState<string | null>(null);
   const [withdrawReason, setWithdrawReason] = useState('');
+  const [redactingId, setRedactingId] = useState<string | null>(null);
 
   async function handleApprove() {
     try {
@@ -101,6 +103,15 @@ export function VersionsPanel() {
               >
                 与当前比较
               </button>
+              {!s.withdrawn && (
+                <button
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setRedactingId(s.snapshotId)}
+                  title="派生不含媒体本体与内部作者的脱敏包，供外部审阅"
+                >
+                  导出脱敏包
+                </button>
+              )}
               {!s.withdrawn && current?.snapshotId !== s.snapshotId && (
                 <button
                   className="btn btn-ghost btn-sm btn-danger"
@@ -180,6 +191,13 @@ export function VersionsPanel() {
           diff={state.versionDiff}
           onClose={() => store.clearComparison()}
           onSeek={(us) => store.setPlaybackPosition(us)}
+        />
+      )}
+
+      {redactingId && (
+        <RedactedExportDialog
+          snapshotId={redactingId}
+          onClose={() => setRedactingId(null)}
         />
       )}
     </div>

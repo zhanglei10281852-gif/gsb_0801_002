@@ -1032,6 +1032,22 @@ textarea.text-input {
   margin-top: 6px;
   font-size: 12px;
 }
+.import-feedback-banner {
+  border-color: var(--c-resolved);
+}
+.import-feedback-banner h3 {
+  color: var(--c-resolved);
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+.import-redacted-notice {
+  border-color: var(--warning);
+}
+.import-redacted-notice h3 {
+  color: var(--warning);
+  margin: 0 0 8px;
+  font-size: 14px;
+}
 
 /* ---------- Responsive ---------- */
 @media (max-width: 960px) {

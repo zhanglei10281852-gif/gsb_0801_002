@@ -42,6 +42,8 @@ export interface ProjectMeta {
   lastPackageId: string | null;
   /** 当前项目所基于的已批准快照 ID */
   baseSnapshotId: string | null;
+  /** 若本项目由脱敏审阅包派生，则记录该脱敏包 ID（外部审阅项目）；否则为 null */
+  derivedFromRedactedPackageId: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -129,6 +131,7 @@ export interface ProjectMetaUpdatedEvent extends EventBase {
       | "mediaPersisted"
       | "lastPackageId"
       | "baseSnapshotId"
+      | "derivedFromRedactedPackageId"
     >
   >;
 }
@@ -259,16 +262,38 @@ export interface PackageSource {
   projectName: string;
 }
 
-/** 审阅包清单（不含校验和的部分），即被校验的载荷 */
-export interface ReviewPackagePayload {
+/** 审阅包种类：完整事件包 vs 从审批快照派生的脱敏包 */
+export type PackageKind = "full" | "redacted";
+
+/**
+ * 脱敏批注：保留原始批注 ID 与微秒定位，但作者替换为别名，
+ * 不携带内部作者身份信息。外部审阅人据此围绕同一时间线给出意见。
+ */
+export interface RedactedAnnotation {
+  /** 原始批注稳定标识，导回外部反馈时用于匹配原批注 */
+  id: string;
+  startUs: Microseconds;
+  endUs: Microseconds;
+  /** 匿名别名，如「审阅人 A」，在包内稳定但不可逆映射到真实作者 */
+  authorAlias: string;
+  status: AnnotationStatus;
+  tags: string[];
+  note: string;
+}
+
+/** 完整审阅包载荷：携带完整事件日志 */
+export interface FullReviewPackagePayload {
   format: "media-review-package";
   formatVersion: number;
+  packageKind: "full";
   /** 包的稳定 ID，用于幂等导入与断点续传 */
   packageId: string;
   /** 本包所基于的上一个包 ID（谱系链首端为 null） */
   parentPackageId: string | null;
   /** 导出时项目所基于的已批准快照 ID（若有） */
   baseSnapshotId: string | null;
+  /** 若本项目由脱敏包派生，记录该脱敏包 ID；否则为 null */
+  derivedFromRedactedPackageId: string | null;
   source: PackageSource;
   project: ProjectMeta;
   mediaFingerprint: MediaFingerprint;
@@ -276,11 +301,52 @@ export interface ReviewPackagePayload {
   events: ProjectEvent[];
 }
 
+/**
+ * 脱敏审阅包载荷：从指定审批快照派生。
+ * 不含媒体本体、不含内部作者真实身份、不含完整事件日志，
+ * 但保留批注 ID、微秒定位、媒体指纹（可验证来源）与谱系关系。
+ */
+export interface RedactedReviewPackagePayload {
+  format: "media-review-package";
+  formatVersion: number;
+  packageKind: "redacted";
+  /** 脱敏包的稳定 ID */
+  packageId: string;
+  /** 派生时原项目的最近一个包 ID（谱系链） */
+  parentPackageId: string | null;
+  /** 派生所基于的已批准快照 ID */
+  baseSnapshotId: string;
+  /** 显式记录派生来源快照 ID（与 baseSnapshotId 一致，便于语义识别） */
+  derivedFromSnapshotId: string;
+  source: PackageSource;
+  project: ProjectMeta;
+  mediaFingerprint: MediaFingerprint;
+  /** 快照时刻的批注集合（作者已匿名化） */
+  annotations: RedactedAnnotation[];
+  /** 脱敏导出时间（毫秒） */
+  redactedAt: number;
+}
+
+/** 审阅包清单（不含校验和的部分），即被校验的载荷 */
+export type ReviewPackagePayload =
+  | FullReviewPackagePayload
+  | RedactedReviewPackagePayload;
+
 /** 磁盘上的审阅包文件结构 */
-export interface ReviewPackage extends ReviewPackagePayload {
+export type ReviewPackage = ReviewPackagePayload & {
   /** 对 payload 规范化 JSON 的 SHA-256 校验和（小写十六进制） */
   checksum: string;
-}
+};
+
+/** 完整审阅包文件 */
+export type FullReviewPackage = FullReviewPackagePayload & {
+  checksum: string;
+};
+
+/** 脱敏审阅包文件 */
+export type RedactedReviewPackage = RedactedReviewPackagePayload & {
+  checksum: string;
+};
 
 /** 指纹校验结果 */
 export type FingerprintMatch =
@@ -318,6 +384,7 @@ export interface ImportRecord {
 export interface ImportSession {
   status: ImportStatus;
   packageId: string;
+  packageKind: PackageKind;
   parentPackageId: string | null;
   source: PackageSource | null;
   projectName: string;
@@ -332,4 +399,10 @@ export interface ImportSession {
   /** 分支合并分析（旧版本包导入时计算） */
   branchAnalysis: BranchMergeAnalysis | null;
   baseSnapshotId: string | null;
+  /** 脱敏包导入时携带的快照批注（作者已匿名） */
+  redactedAnnotations: RedactedAnnotation[] | null;
+  /** 本次导入是否为外部反馈（基于脱敏包派生项目导出的完整包） */
+  isExternalFeedback: boolean;
+  /** 外部反馈被识别为基于的快照 ID */
+  feedbackBaseSnapshotId: string | null;
 }

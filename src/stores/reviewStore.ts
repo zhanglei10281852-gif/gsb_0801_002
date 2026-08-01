@@ -1,0 +1,391 @@
+import { defineStore } from 'pinia';
+import { ref, computed, shallowRef } from 'vue';
+import { ProjectSession, type SessionState } from '../core/session';
+import type { Conflict } from '../core/reducer';
+import type { Project, Annotation, AnnotationStatus } from '../core/model';
+import type { AnnotationPatch } from '../core/oplog';
+import type { Micros } from '../core/micros';
+import { fromSeconds } from '../core/micros';
+import {
+  createDefaultAdapter,
+  StorageError,
+  type StorageAdapter,
+  type ProjectSummary,
+} from '../storage';
+import { newId } from '../core/ids';
+import { BroadcastChannelBus } from '../core/channel';
+
+/**
+ * UI-facing store.
+ * -----------------------------------------------------------------------------
+ * This is the ONLY bridge between Vue components and the persistence core. It
+ * owns a StorageAdapter and a ProjectSession; components call intent methods
+ * here and read reactive state. Components never import the storage layer or
+ * touch IndexedDB — that boundary is enforced by keeping all adapter usage in
+ * this module (and the session it drives).
+ *
+ * `phase` drives the required lifecycle UI states:
+ *   loading      – first paint / restoring from disk
+ *   processing   – a durable write or media decode is in flight
+ *   ready        – a project is open and idle
+ *   empty        – no project selected yet (project list)
+ *   storage-full – last write hit the quota; user must free space
+ *   media-error  – stored media is missing/changed and cannot be played
+ */
+export type Phase =
+  | 'loading'
+  | 'processing'
+  | 'ready'
+  | 'empty'
+  | 'storage-full'
+  | 'media-error';
+
+const ORIGIN_KEY = 'mrs.origin';
+const AUTHOR_KEY = 'mrs.author';
+
+/** A per-window stable id, persisted so reloads of the SAME tab keep identity. */
+function resolveOrigin(): string {
+  try {
+    const existing = sessionStorage.getItem(ORIGIN_KEY);
+    if (existing) return existing;
+    const id = `win-${newId().slice(0, 8)}`;
+    sessionStorage.setItem(ORIGIN_KEY, id);
+    return id;
+  } catch {
+    return `win-${newId().slice(0, 8)}`;
+  }
+}
+
+export const useStore = defineStore('review', () => {
+  const phase = ref<Phase>('loading');
+  const durable = ref(true);
+  const errorMessage = ref<string | null>(null);
+  const projects = ref<ProjectSummary[]>([]);
+  const project = ref<Project | null>(null);
+  const conflicts = ref<Conflict[]>([]);
+  const statusFilter = ref<Set<AnnotationStatus>>(new Set());
+  const activeAnnotationId = ref<string | null>(null);
+
+  // Non-reactive infrastructure kept in shallowRefs to avoid deep proxying.
+  const adapter = shallowRef<StorageAdapter | null>(null);
+  const session = shallowRef<ProjectSession | null>(null);
+  const bus = shallowRef<BroadcastChannelBus | null>(null);
+  // The live object URL for the currently loaded media blob (revoked on swap).
+  const mediaUrl = ref<string | null>(null);
+
+  const origin = resolveOrigin();
+  const author = ref<string>(loadAuthor());
+
+  function loadAuthor(): string {
+    try {
+      return localStorage.getItem(AUTHOR_KEY) ?? 'Reviewer';
+    } catch {
+      return 'Reviewer';
+    }
+  }
+
+  function setAuthor(name: string): void {
+    author.value = name.trim() || 'Reviewer';
+    try {
+      localStorage.setItem(AUTHOR_KEY, author.value);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const visibleAnnotations = computed<Annotation[]>(() => {
+    if (!project.value) return [];
+    const all = Object.values(project.value.annotations).filter((a) => !a.deleted);
+    const filtered =
+      statusFilter.value.size === 0
+        ? all
+        : all.filter((a) => statusFilter.value.has(a.status));
+    return filtered.sort((a, b) => (BigInt(a.start) < BigInt(b.start) ? -1 : 1));
+  });
+
+  function applySessionState(s: SessionState): void {
+    project.value = s.project;
+    conflicts.value = s.conflicts;
+  }
+
+  async function init(): Promise<void> {
+    phase.value = 'loading';
+    try {
+      const created = createDefaultAdapter();
+      adapter.value = created.adapter;
+      durable.value = created.durable;
+      await created.adapter.init();
+      bus.value = new BroadcastChannelBus();
+      await refreshProjectList();
+      phase.value = 'empty';
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  async function refreshProjectList(): Promise<void> {
+    if (!adapter.value) return;
+    projects.value = await adapter.value.listProjects();
+  }
+
+  async function createProject(name: string): Promise<void> {
+    if (!adapter.value || !bus.value) return;
+    phase.value = 'processing';
+    try {
+      const id = `proj-${newId()}`;
+      const s = new ProjectSession(id, origin, author.value, adapter.value, bus.value);
+      await s.load();
+      await s.createProject(name || 'Untitled review');
+      bindSession(s);
+      await refreshProjectList();
+      phase.value = 'ready';
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  async function openProject(id: string): Promise<void> {
+    if (!adapter.value || !bus.value) return;
+    phase.value = 'processing';
+    try {
+      session.value?.close();
+      const s = new ProjectSession(id, origin, author.value, adapter.value, bus.value);
+      await s.load();
+      bindSession(s);
+      await loadMediaBlob();
+      phase.value = project.value ? 'ready' : 'empty';
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  function bindSession(s: ProjectSession): void {
+    session.value = s;
+    s.subscribe(applySessionState);
+  }
+
+  function closeProject(): void {
+    session.value?.close();
+    session.value = null;
+    project.value = null;
+    conflicts.value = [];
+    activeAnnotationId.value = null;
+    revokeMediaUrl();
+    phase.value = 'empty';
+  }
+
+  // --- Media -----------------------------------------------------------------
+
+  async function attachLocalFile(file: File): Promise<void> {
+    if (!session.value || !adapter.value) return;
+    phase.value = 'processing';
+    try {
+      const kind: 'video' | 'audio' = file.type.startsWith('audio')
+        ? 'audio'
+        : 'video';
+      const mediaId = await session.value.attachMedia({
+        name: file.name,
+        mime: file.type || 'application/octet-stream',
+        size: file.size,
+        lastModified: file.lastModified,
+        kind,
+      });
+      // Persist the bytes LOCALLY only — never uploaded anywhere.
+      await adapter.value.putMediaBlob({
+        projectId: session.value.projectId,
+        mediaId,
+        name: file.name,
+        mime: file.type,
+        size: file.size,
+        lastModified: file.lastModified,
+        blob: file,
+      });
+      await loadMediaBlob();
+      phase.value = 'ready';
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  async function loadMediaBlob(): Promise<void> {
+    revokeMediaUrl();
+    const media = project.value?.media;
+    if (!session.value || !adapter.value || !media) return;
+    const record = await adapter.value.getMediaBlob(session.value.projectId, media.id);
+    if (!record) {
+      // Bytes are gone (evicted / different machine): surface media-error but
+      // keep the project + annotations intact so review notes are not lost.
+      phase.value = 'media-error';
+      return;
+    }
+    // Heuristic: if size/lastModified differ from what was recorded, the user
+    // likely picked a different file — flag it rather than trust timestamps.
+    if (record.size !== media.size || record.lastModified !== media.lastModified) {
+      phase.value = 'media-error';
+      return;
+    }
+    mediaUrl.value = URL.createObjectURL(record.blob);
+  }
+
+  function revokeMediaUrl(): void {
+    if (mediaUrl.value) {
+      URL.revokeObjectURL(mediaUrl.value);
+      mediaUrl.value = null;
+    }
+  }
+
+  async function setMediaDuration(durationMicros: Micros): Promise<void> {
+    const media = project.value?.media;
+    if (!session.value || !media || media.durationMicros) return;
+    try {
+      await session.value.setMediaDuration(media.id, durationMicros);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  // --- Playhead --------------------------------------------------------------
+
+  let playheadTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Debounced persistence of the playhead (fires while scrubbing/playing). */
+  function persistPlayhead(seconds: number): void {
+    if (!session.value) return;
+    if (playheadTimer) clearTimeout(playheadTimer);
+    playheadTimer = setTimeout(() => {
+      session.value?.setPlayhead(fromSeconds(seconds)).catch(handleError);
+    }, 400);
+  }
+
+  // --- Annotations -----------------------------------------------------------
+
+  async function createAnnotation(input: {
+    start: Micros;
+    end: Micros;
+    status: AnnotationStatus;
+    tags: string[];
+    body: string;
+  }): Promise<void> {
+    if (!session.value) return;
+    try {
+      const id = await session.value.createAnnotation(input);
+      activeAnnotationId.value = id;
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  async function updateAnnotation(id: string, patch: AnnotationPatch): Promise<void> {
+    if (!session.value) return;
+    try {
+      await session.value.updateAnnotation(id, patch);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  async function deleteAnnotation(id: string): Promise<void> {
+    if (!session.value) return;
+    try {
+      await session.value.deleteAnnotation(id);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  async function resolveConflict(
+    conflict: Conflict,
+    resolution: 'keep-current' | 'apply',
+    patch?: AnnotationPatch,
+  ): Promise<void> {
+    if (!session.value) return;
+    try {
+      await session.value.resolveConflict(conflict, resolution, patch);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  function toggleStatusFilter(status: AnnotationStatus): void {
+    const next = new Set(statusFilter.value);
+    if (next.has(status)) next.delete(status);
+    else next.add(status);
+    statusFilter.value = next;
+  }
+
+  function clearStatusFilter(): void {
+    statusFilter.value = new Set();
+  }
+
+  function setActive(id: string | null): void {
+    activeAnnotationId.value = id;
+  }
+
+  async function deleteProject(id: string): Promise<void> {
+    if (!adapter.value) return;
+    try {
+      if (session.value?.projectId === id) closeProject();
+      await adapter.value.deleteProject(id);
+      await refreshProjectList();
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  function handleError(err: unknown): void {
+    if (err instanceof StorageError) {
+      if (err.code === 'quota-exceeded') {
+        phase.value = 'storage-full';
+        errorMessage.value = '本地存储空间不足，请清理浏览器存储后重试。';
+        return;
+      }
+      if (err.code === 'unavailable') {
+        errorMessage.value = '当前浏览器不支持本地存储，数据将无法持久化。';
+        phase.value = 'ready';
+        return;
+      }
+    }
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+    // Keep the app usable; do not hard-crash the phase.
+    if (phase.value === 'processing') phase.value = project.value ? 'ready' : 'empty';
+  }
+
+  function dismissError(): void {
+    errorMessage.value = null;
+  }
+
+  return {
+    // state
+    phase,
+    durable,
+    errorMessage,
+    projects,
+    project,
+    conflicts,
+    statusFilter,
+    activeAnnotationId,
+    mediaUrl,
+    author,
+    origin,
+    // getters
+    visibleAnnotations,
+    // actions
+    init,
+    setAuthor,
+    refreshProjectList,
+    createProject,
+    openProject,
+    closeProject,
+    deleteProject,
+    attachLocalFile,
+    setMediaDuration,
+    persistPlayhead,
+    createAnnotation,
+    updateAnnotation,
+    deleteAnnotation,
+    resolveConflict,
+    toggleStatusFilter,
+    clearStatusFilter,
+    setActive,
+    dismissError,
+  };
+});

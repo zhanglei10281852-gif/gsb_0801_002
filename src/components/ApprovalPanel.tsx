@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import type { ProjectRepository } from '../services/ProjectRepository';
 import type { SnapshotRecord } from '../state/projectReducer';
 import { formatMicroseconds } from '../model/time';
+import { downloadPackage } from '../services/reviewPackageService';
 
 interface ApprovalPanelProps {
   repository: ProjectRepository;
@@ -53,6 +54,38 @@ export function ApprovalPanel({ repository, snapshots, selectedId, onSelect, onC
     }
   };
 
+  const exportRedacted = async (snapshotId: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const media = await repository.getMedia();
+      let fingerprintValue = `redacted-${snapshotId}`;
+      if (media?.blob) {
+        const { computeSha256 } = await import('../media/fingerprint');
+        fingerprintValue = await computeSha256(media.blob);
+      } else if (media?.handle) {
+        const { resolveStoredMedia } = await import('../media/mediaService');
+        const resolved = await resolveStoredMedia(media);
+        if (resolved.permissionState === 'ready') {
+          const response = await fetch(resolved.url);
+          const blob = await response.blob();
+          const { computeSha256 } = await import('../media/fingerprint');
+          fingerprintValue = await computeSha256(blob);
+          resolved.revoke();
+        }
+      }
+      const reviewPackage = repository.exportRedactedPackage(snapshotId, {
+        algorithm: 'sha-256',
+        value: fingerprintValue
+      });
+      downloadPackage(reviewPackage);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <section className="panel">
       <h3>审批快照与版本比较</h3>
@@ -71,17 +104,31 @@ export function ApprovalPanel({ repository, snapshots, selectedId, onSelect, onC
       {error && <div className="error-banner">{error}</div>}
       <div className="snapshot-list">
         {active.map((snapshot) => (
-          <button
-            type="button"
+          <div
             key={snapshot.snapshot.snapshotId}
             className={`snapshot-item ${selectedId === snapshot.snapshot.snapshotId ? 'selected' : ''}`}
+            role="button"
+            tabIndex={0}
             onClick={() => onSelect(snapshot.snapshot.snapshotId)}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter' || event.key === ' ') onSelect(snapshot.snapshot.snapshotId);
+            }}
           >
             <strong>{snapshot.snapshot.label}</strong>
             <span>{snapshot.snapshot.approvedBy} · {new Date(snapshot.snapshot.approvedAt).toLocaleString()}</span>
             <span>位置：{formatMicroseconds(snapshot.snapshot.position)}</span>
             <span>{Object.keys(snapshot.snapshot.annotationStates).length} 条批注</span>
-          </button>
+            <button
+              type="button"
+              disabled={busy || repository.isExternalRedactedProject()}
+              onClick={(event) => {
+                event.stopPropagation();
+                void exportRedacted(snapshot.snapshot.snapshotId);
+              }}
+            >
+              导出脱敏外部包
+            </button>
+          </div>
         ))}
         {active.length === 0 && <p className="project-meta">暂无有效审批快照。</p>}
       </div>

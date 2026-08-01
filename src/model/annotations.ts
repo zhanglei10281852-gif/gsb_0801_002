@@ -1,6 +1,6 @@
-import type { MicrosecondString } from './time';
+import type { MicrosecondString } from "./time";
 
-export type AnnotationStatus = 'draft' | 'open' | 'resolved' | 'rejected';
+export type AnnotationStatus = "draft" | "open" | "resolved" | "rejected";
 
 export interface Annotation {
   id: string;
@@ -13,6 +13,10 @@ export interface Annotation {
   createdAt: string;
   updatedAt: string;
   deleted?: boolean;
+  external?: boolean;
+  redactedReference?: boolean;
+  sourceAnnotationId?: string;
+  sourceSnapshotId?: string;
 }
 
 export interface ConflictVersion {
@@ -29,11 +33,16 @@ export interface AnnotationConflict {
 }
 
 export function normalizeTags(tags: string[]): string[] {
-  return Array.from(new Set(tags.map((tag) => tag.trim()).filter(Boolean))).sort();
+  return Array.from(
+    new Set(tags.map((tag) => tag.trim()).filter(Boolean)),
+  ).sort();
 }
 
-export function validateInterval(start: MicrosecondString, end: MicrosecondString) {
+export function validateInterval(
+  start: MicrosecondString,
+  end: MicrosecondString,
+) {
   if (BigInt(end) < BigInt(start)) {
-    throw new Error('批注结束时间不能早于开始时间');
+    throw new Error("批注结束时间不能早于开始时间");
   }
 }

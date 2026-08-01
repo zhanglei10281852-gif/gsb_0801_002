@@ -7,6 +7,7 @@ import {
 } from "../services/reviewPackageService";
 import { computeSha256 } from "../media/fingerprint";
 import { resolveStoredMedia } from "../media/mediaService";
+import { getPackageKind } from "../services/externalPackageService";
 import type {
   ImportController,
   ImportProgress,
@@ -66,10 +67,25 @@ export function PackagePanel({
     return unsubscribe;
   }, [wizard]);
 
+  const isExternal = repository.isExternalRedactedProject();
+
   const handleExport = async () => {
     setExporting(true);
     setExportMessage(null);
     try {
+      let reviewPackage: ReviewPackage;
+      if (isExternal) {
+        const fingerprint = `external-${Date.now()}`;
+        reviewPackage = repository.exportPackage({
+          algorithm: "sha-256",
+          value: fingerprint,
+        });
+        downloadPackage(reviewPackage);
+        setExportMessage(
+          `已导出外部反馈包，包含 ${reviewPackage.operations.length} 条操作记录。该包将作为分支接回原项目谱系。`,
+        );
+        return;
+      }
       const stored = await repository.getMedia();
       if (!stored) throw new Error("没有可用的媒体引用，无法计算指纹");
       const blob = stored.blob;
@@ -88,7 +104,7 @@ export function PackagePanel({
       } else {
         throw new Error("没有可计算指纹的媒体内容");
       }
-      const reviewPackage = repository.exportPackage({
+      reviewPackage = repository.exportPackage({
         algorithm: "sha-256",
         value: fingerprintValue,
       });
@@ -258,6 +274,14 @@ export function PackagePanel({
           <span>
             指纹：SHA-256{" "}
             {wizard.reviewPackage.manifest.mediaFingerprint.value.slice(0, 16)}…
+          </span>
+          <span>
+            包类型：
+            {getPackageKind(wizard.reviewPackage) === "redacted"
+              ? "脱敏外部审阅包"
+              : getPackageKind(wizard.reviewPackage) === "redacted-feedback"
+                ? "外部反馈回流包"
+                : "完整审阅包"}
           </span>
           <span>
             操作记录：{wizard.reviewPackage.operations.length} 条（新增{" "}

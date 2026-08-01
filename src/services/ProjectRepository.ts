@@ -8,7 +8,11 @@ import type {
   OperationPayload,
   ProjectInfo,
 } from "../model/operations";
-import type { MediaFingerprint, ReviewPackage } from "../model/reviewPackage";
+import type {
+  MediaFingerprint,
+  RedactedPackageSource,
+  ReviewPackage,
+} from "../model/reviewPackage";
 import type { MicrosecondString } from "../model/time";
 import { asMicrosecondString } from "../model/time";
 import {
@@ -21,6 +25,13 @@ import {
 } from "../state/projectReducer";
 import { normalizeStorageError } from "./errors";
 import { buildReviewPackage, computeHeadIds } from "./reviewPackageService";
+import {
+  assertRedactedPackageSafety,
+  buildRedactedReviewPackage,
+  getPackageKind,
+  inferTimelineDuration,
+  markRedactedFeedbackPackage,
+} from "./externalPackageService";
 import {
   ImportControllerImpl,
   prepareImport,
@@ -186,6 +197,7 @@ export class ProjectRepository {
       body: input.body.trim(),
       createdAt: now,
       updatedAt: now,
+      ...(this.state.project?.redactedFrom ? { external: true } : {}),
     };
     return this.commitOperation({ type: "annotation.add", annotation }).then(
       () => id,
@@ -195,6 +207,9 @@ export class ProjectRepository {
   updateAnnotation(id: string, patch: Partial<AnnotationInput>): Promise<void> {
     return this.commitOperation(async () => {
       const existing = this.getAnnotationOrThrow(id);
+      if (existing.redactedReference) {
+        throw new Error("脱敏参考批注不可修改，它们仅用于定位参考");
+      }
       const next: Annotation = {
         ...existing,
         start: patch.start ? asMicrosecondString(patch.start) : existing.start,
@@ -211,7 +226,12 @@ export class ProjectRepository {
   }
 
   deleteAnnotation(id: string): Promise<void> {
-    this.getAnnotationOrThrow(id);
+    const existing = this.getAnnotationOrThrow(id);
+    if (existing.redactedReference) {
+      return Promise.reject(
+        new Error("脱敏参考批注不可删除，它们仅用于定位参考"),
+      );
+    }
     return this.commitOperation({
       type: "annotation.delete",
       annotationId: id,
@@ -261,7 +281,7 @@ export class ProjectRepository {
 
   exportPackage(mediaFingerprint: MediaFingerprint): ReviewPackage {
     if (!this.state.project) throw new Error("项目尚未打开");
-    return buildReviewPackage({
+    const reviewPackage = buildReviewPackage({
       clientId: this.clientId,
       clientLabel: this.clientLabel,
       project: {
@@ -269,11 +289,68 @@ export class ProjectRepository {
         name: this.state.project.name,
         createdAt: this.state.project.createdAt,
         media: this.state.project.media,
+        timelineDuration: this.state.project.timelineDuration,
+        redactedFrom: this.state.project.redactedFrom,
       },
       mediaFingerprint,
       operations: this.operations,
       approvedSnapshotIds: this.state.approvedSnapshotIds,
     });
+    if (this.state.project.redactedFrom) {
+      const createOperation = this.operations.find(
+        (operation) => operation.type === "project.create",
+      );
+      const source: RedactedPackageSource = {
+        projectId: this.state.project.redactedFrom.projectId,
+        snapshotId: this.state.project.redactedFrom.snapshotId,
+        snapshotLabel: "外部反馈",
+        sourcePackageId: this.state.project.redactedFrom.sourcePackageId,
+        sourceHeadIds: createOperation
+          ? [...createOperation.parents]
+          : [...this.state.headIds],
+      };
+      markRedactedFeedbackPackage(reviewPackage, source);
+    }
+    return reviewPackage;
+  }
+
+  exportRedactedPackage(
+    snapshotId: string,
+    mediaFingerprint: MediaFingerprint,
+  ): ReviewPackage {
+    const snapshotRecord = this.state.snapshots.find(
+      (item) => item.snapshot.snapshotId === snapshotId,
+    );
+    if (!snapshotRecord) throw new Error(`审批快照不存在: ${snapshotId}`);
+    if (snapshotRecord.withdrawn)
+      throw new Error("不能从已撤回的审批快照导出脱敏包");
+    if (!this.state.project) throw new Error("项目尚未打开");
+    const timelineDuration =
+      snapshotRecord.snapshot.timelineDuration ??
+      this.state.project.timelineDuration ??
+      inferTimelineDuration(
+        Object.values(snapshotRecord.snapshot.annotationStates).filter(
+          (annotation) => !annotation.deleted,
+        ),
+        this.state.position,
+      );
+    const reviewPackage = buildRedactedReviewPackage({
+      clientId: this.clientId,
+      project: this.state.project,
+      snapshot: snapshotRecord.snapshot,
+      fingerprintValue: mediaFingerprint.value,
+      timelineDuration,
+    });
+    assertRedactedPackageSafety(reviewPackage);
+    return reviewPackage;
+  }
+
+  isExternalRedactedProject(): boolean {
+    return this.state.project?.media.kind === "redacted";
+  }
+
+  getPackageKind(reviewPackage: ReviewPackage) {
+    return getPackageKind(reviewPackage);
   }
 
   getHeadIds(): string[] {
@@ -350,6 +427,7 @@ export class ProjectRepository {
       reviewPackage,
       prepared.targetProjectId,
       existingIds,
+      prepared.existingOperations,
     );
   }
 
@@ -360,6 +438,9 @@ export class ProjectRepository {
   approveSnapshot(label: string): Promise<string> {
     return this.commitOperation((): OperationPayload => {
       if (!this.state.project) throw new Error("项目尚未打开");
+      if (this.state.project.media.kind === "redacted") {
+        throw new Error("外部脱敏项目不能创建审批快照，审批仅在原项目中进行");
+      }
       const snapshotId = createStableId("snapshot");
       const currentAnnotations = getCurrentAnnotations(this.state);
       const annotationStates: Record<string, Annotation> = {};
@@ -372,6 +453,7 @@ export class ProjectRepository {
         approvedAt: new Date().toISOString(),
         approvedBy: this.clientLabel,
         position: this.state.position,
+        timelineDuration: this.state.project?.timelineDuration,
         headIds: [...this.state.headIds],
         annotationStates,
       };
@@ -449,9 +531,11 @@ export class ProjectRepository {
   }
 
   private commitOperation(
-    factory: OperationPayload | (() => OperationPayload | Promise<OperationPayload>),
+    factory:
+      | OperationPayload
+      | (() => OperationPayload | Promise<OperationPayload>),
   ): Promise<void> {
-    this.commitQueue = this.commitQueue.then(async () => {
+    const run = async () => {
       if (!this.state.project) throw new Error("项目尚未打开");
       const payload = typeof factory === "function" ? await factory() : factory;
       const now = new Date().toISOString();
@@ -475,7 +559,8 @@ export class ProjectRepository {
         await this.reloadCurrentProject();
         throw normalizeStorageError(error);
       }
-    });
+    };
+    this.commitQueue = this.commitQueue.then(run, run);
     return this.commitQueue;
   }
 

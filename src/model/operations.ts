@@ -1,7 +1,7 @@
-import type { Annotation } from './annotations';
-import type { MicrosecondString } from './time';
+import type { Annotation } from "./annotations";
+import type { MicrosecondString } from "./time";
 
-export type MediaStorageKind = 'handle' | 'blob';
+export type MediaStorageKind = "handle" | "blob" | "redacted";
 
 export interface ProjectMediaReference {
   kind: MediaStorageKind;
@@ -17,6 +17,12 @@ export interface ProjectInfo {
   createdAt: string;
   updatedAt: string;
   media: ProjectMediaReference;
+  timelineDuration?: MicrosecondString;
+  redactedFrom?: {
+    projectId: string;
+    snapshotId: string;
+    sourcePackageId?: string;
+  };
 }
 
 export interface ClientMeta {
@@ -33,39 +39,40 @@ export interface OperationBase extends ClientMeta {
 }
 
 export interface CreateProjectOperation extends OperationBase {
-  type: 'project.create';
+  type: "project.create";
   project: ProjectInfo;
   position?: MicrosecondString;
+  timelineDuration?: MicrosecondString;
 }
 
 export interface RenameProjectOperation extends OperationBase {
-  type: 'project.rename';
+  type: "project.rename";
   name: string;
 }
 
 export interface SetPositionOperation extends OperationBase {
-  type: 'position.set';
+  type: "position.set";
   position: MicrosecondString;
 }
 
 export interface AddAnnotationOperation extends OperationBase {
-  type: 'annotation.add';
+  type: "annotation.add";
   annotation: Annotation;
 }
 
 export interface UpdateAnnotationOperation extends OperationBase {
-  type: 'annotation.update';
+  type: "annotation.update";
   annotation: Annotation;
 }
 
 export interface DeleteAnnotationOperation extends OperationBase {
-  type: 'annotation.delete';
+  type: "annotation.delete";
   annotationId: string;
   at: string;
 }
 
 export interface ResolveConflictOperation extends OperationBase {
-  type: 'conflict.resolve';
+  type: "conflict.resolve";
   annotationId: string;
   annotation: Annotation;
 }
@@ -76,17 +83,18 @@ export interface ApprovalSnapshot {
   approvedAt: string;
   approvedBy: string;
   position: MicrosecondString;
+  timelineDuration?: MicrosecondString;
   headIds: string[];
   annotationStates: Record<string, Annotation>;
 }
 
 export interface ApproveSnapshotOperation extends OperationBase {
-  type: 'snapshot.approve';
+  type: "snapshot.approve";
   snapshot: ApprovalSnapshot;
 }
 
 export interface WithdrawApprovalOperation extends OperationBase {
-  type: 'snapshot.withdraw';
+  type: "snapshot.withdraw";
   snapshotId: string;
   reason: string;
   at: string;
@@ -105,15 +113,18 @@ export type Operation =
 
 export function isAnnotationMutation(operation: Operation): boolean {
   return (
-    operation.type === 'annotation.add' ||
-    operation.type === 'annotation.update' ||
-    operation.type === 'annotation.delete' ||
-    operation.type === 'conflict.resolve'
+    operation.type === "annotation.add" ||
+    operation.type === "annotation.update" ||
+    operation.type === "annotation.delete" ||
+    operation.type === "conflict.resolve"
   );
 }
 
 export function isSnapshotOperation(operation: Operation): boolean {
-  return operation.type === 'snapshot.approve' || operation.type === 'snapshot.withdraw';
+  return (
+    operation.type === "snapshot.approve" ||
+    operation.type === "snapshot.withdraw"
+  );
 }
 
 export type OperationPayload =

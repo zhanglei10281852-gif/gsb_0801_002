@@ -270,6 +270,13 @@ function ReviewStation({
                   <span className="spinner" /> 正在恢复媒体引用…
                 </div>
               )}
+              {station.mediaState === "external" && (
+                <div className="media-placeholder">
+                  这是从审批快照派生的脱敏外部审阅包，不包含原始媒体。
+                  <br />
+                  请直接使用下方时间线定位微秒区间并添加外部反馈；导出反馈包后交回内部项目。
+                </div>
+              )}
               {station.mediaState === "permission" && (
                 <div className="media-placeholder">
                   需要重新授权访问原文件。浏览器会弹出文件权限提示；若未弹出，请重新选择文件。
@@ -299,6 +306,7 @@ function ReviewStation({
               annotations={station.visibleAnnotations}
               snapshots={activeSnapshots}
               position={station.position}
+              timelineDuration={repository.current.project?.timelineDuration}
               onSeek={seekTo}
               onSelect={station.setSelectedAnnotationId}
               onSelectSnapshot={setSelectedSnapshotId}
@@ -315,13 +323,23 @@ function ReviewStation({
               <span>客户端 ID：{repository.clientId}</span>
               <span>双窗口冲突会显示来源窗口与时间。</span>
             </div>
-            <ApprovalPanel
-              repository={repository}
-              snapshots={repository.current.snapshots}
-              selectedId={selectedSnapshotId}
-              onSelect={setSelectedSnapshotId}
-              onChanged={() => station.refresh()}
-            />
+            {!repository.isExternalRedactedProject() && (
+              <ApprovalPanel
+                repository={repository}
+                snapshots={repository.current.snapshots}
+                selectedId={selectedSnapshotId}
+                onSelect={setSelectedSnapshotId}
+                onChanged={() => station.refresh()}
+              />
+            )}
+            {repository.isExternalRedactedProject() && (
+              <section className="panel">
+                <h3>外部反馈说明</h3>
+                <p className="project-meta">
+                  该项目从审批快照派生，已隐藏原始作者和说明。请围绕时间线新增批注，完成后通过审阅包面板导出反馈包。
+                </p>
+              </section>
+            )}
             <AnnotationList
               annotations={station.visibleAnnotations}
               conflictIds={conflictIds}

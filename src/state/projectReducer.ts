@@ -235,10 +235,12 @@ export function reduceOperations(operations: Operation[]): ReducedProjectState {
     if (result.conflict) conflicts.push(result.conflict);
   }
   const projectName = chooseProjectName(operations) ?? create.project.name;
+  const timelineDuration = create.timelineDuration ?? create.project.timelineDuration;
   const project: ProjectInfo = {
     ...create.project,
     name: projectName,
     updatedAt: chooseUpdatedAt(operations),
+    ...(timelineDuration ? { timelineDuration } : {}),
   };
   const snapshotOps = sorted.filter(
     (item): item is Extract<Operation, { type: "snapshot.approve" }> =>

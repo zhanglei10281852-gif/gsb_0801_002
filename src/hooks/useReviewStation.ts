@@ -1,14 +1,35 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import type { Annotation, AnnotationConflict, AnnotationStatus } from '../model/annotations';
-import type { ProjectRepository } from '../services/ProjectRepository';
-import type { ProjectRecord } from '../services/storage/StorageAdapter';
-import { isQuotaError, MediaUnavailableError, StorageQuotaError } from '../services/errors';
-import { resolveStoredMedia, type ResolvedMedia } from '../media/mediaService';
-import { microsecondsFromSeconds, type MicrosecondString } from '../model/time';
-import type { Operation } from '../model/operations';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import type {
+  Annotation,
+  AnnotationConflict,
+  AnnotationStatus,
+} from "../model/annotations";
+import type { ProjectRepository } from "../services/ProjectRepository";
+import type { ProjectRecord } from "../services/storage/StorageAdapter";
+import {
+  isQuotaError,
+  MediaUnavailableError,
+  StorageQuotaError,
+} from "../services/errors";
+import { resolveStoredMedia, type ResolvedMedia } from "../media/mediaService";
+import { microsecondsFromSeconds, type MicrosecondString } from "../model/time";
+import type { Operation } from "../model/operations";
 
-export type LoadState = 'loading' | 'ready' | 'empty';
-export type MediaState = 'idle' | 'loading' | 'ready' | 'permission' | 'unavailable';
+export type LoadState = "loading" | "ready" | "empty";
+export type MediaState =
+  | "idle"
+  | "loading"
+  | "ready"
+  | "permission"
+  | "unavailable"
+  | "external";
 
 export interface ReviewStationApi {
   loadState: LoadState;
@@ -25,14 +46,18 @@ export interface ReviewStationApi {
   mediaError: string | null;
   storageError: string | null;
   processing: boolean;
-  statusFilter: AnnotationStatus | 'all';
+  statusFilter: AnnotationStatus | "all";
   tagFilter: string;
   selectedAnnotationId: string | null;
   refresh(): Promise<void>;
-  createProject(name: string, file: File, handle?: FileSystemFileHandle): Promise<void>;
+  createProject(
+    name: string,
+    file: File,
+    handle?: FileSystemFileHandle,
+  ): Promise<void>;
   openProject(projectId: string): Promise<void>;
   closeProject(): void;
-  setStatusFilter(status: AnnotationStatus | 'all'): void;
+  setStatusFilter(status: AnnotationStatus | "all"): void;
   setTagFilter(tag: string): void;
   setSelectedAnnotationId(id: string | null): void;
   reportPlaybackSeconds(seconds: number): void;
@@ -45,38 +70,57 @@ export interface ReviewStationApi {
     tags: string[];
     body: string;
   }): Promise<void>;
-  updateAnnotation(id: string, patch: Partial<Parameters<ProjectRepository['updateAnnotation']>[1]>): Promise<void>;
+  updateAnnotation(
+    id: string,
+    patch: Partial<Parameters<ProjectRepository["updateAnnotation"]>[1]>,
+  ): Promise<void>;
   deleteAnnotation(id: string): Promise<void>;
   resolveConflict(annotationId: string, annotation: Annotation): Promise<void>;
 }
 
-export function useReviewStation(repository: ProjectRepository): ReviewStationApi {
+export function useReviewStation(
+  repository: ProjectRepository,
+): ReviewStationApi {
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [operations, setOperations] = useState<Operation[]>([]);
-  const [position, setPosition] = useState<MicrosecondString>('0' as MicrosecondString);
+  const [position, setPosition] = useState<MicrosecondString>(
+    "0" as MicrosecondString,
+  );
   const [media, setMedia] = useState<ResolvedMedia | null>(null);
-  const [mediaState, setMediaState] = useState<MediaState>('idle');
+  const [mediaState, setMediaState] = useState<MediaState>("idle");
   const [mediaError, setMediaError] = useState<string | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
-  const [loadState, setLoadState] = useState<LoadState>('loading');
+  const [loadState, setLoadState] = useState<LoadState>("loading");
   const [processing, setProcessing] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<AnnotationStatus | 'all'>('all');
-  const [tagFilter, setTagFilter] = useState('');
-  const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
-  const lastSavedPosition = useRef<MicrosecondString>('0' as MicrosecondString);
+  const [statusFilter, setStatusFilter] = useState<AnnotationStatus | "all">(
+    "all",
+  );
+  const [tagFilter, setTagFilter] = useState("");
+  const [selectedAnnotationId, setSelectedAnnotationId] = useState<
+    string | null
+  >(null);
+  const lastSavedPosition = useRef<MicrosecondString>("0" as MicrosecondString);
   const lastPersistAt = useRef(0);
 
   useSyncExternalStore(
-    useCallback((listener: () => void) => repository.subscribe(listener), [repository]),
+    useCallback(
+      (listener: () => void) => repository.subscribe(listener),
+      [repository],
+    ),
     () => repository.getRevision(),
-    () => 0
+    () => 0,
   );
   const current = repository.current;
 
   const allAnnotations = useMemo(() => {
     return Array.from(current.annotations.values())
-      .filter((operation): operation is Extract<Operation, { annotation: Annotation }> => 'annotation' in operation)
+      .filter(
+        (
+          operation,
+        ): operation is Extract<Operation, { annotation: Annotation }> =>
+          "annotation" in operation,
+      )
       .map((operation) => operation.annotation)
       .filter((annotation) => !annotation.deleted)
       .sort((a, b) => {
@@ -89,8 +133,11 @@ export function useReviewStation(repository: ProjectRepository): ReviewStationAp
   const visibleAnnotations = useMemo(() => {
     const query = tagFilter.trim().toLowerCase();
     return allAnnotations.filter((annotation) => {
-      const statusMatches = statusFilter === 'all' || annotation.status === statusFilter;
-      const tagMatches = !query || annotation.tags.some((tag) => tag.toLowerCase().includes(query));
+      const statusMatches =
+        statusFilter === "all" || annotation.status === statusFilter;
+      const tagMatches =
+        !query ||
+        annotation.tags.some((tag) => tag.toLowerCase().includes(query));
       return statusMatches && tagMatches;
     });
   }, [allAnnotations, statusFilter, tagFilter]);
@@ -102,10 +149,12 @@ export function useReviewStation(repository: ProjectRepository): ReviewStationAp
       setProjects(list);
       setOperations(repository.allOperations);
       setPosition(repository.current.position);
-      setLoadState(list.length === 0 && !repository.current.project ? 'empty' : 'ready');
+      setLoadState(
+        list.length === 0 && !repository.current.project ? "empty" : "ready",
+      );
     } catch (error) {
       setStorageError(toErrorMessage(error));
-      setLoadState('ready');
+      setLoadState("ready");
     }
   }, [repository]);
 
@@ -114,29 +163,33 @@ export function useReviewStation(repository: ProjectRepository): ReviewStationAp
     setMedia(null);
     setMediaError(null);
     if (!repository.current.project) {
-      setMediaState('idle');
+      setMediaState("idle");
       return;
     }
-    setMediaState('loading');
+    if (repository.current.project?.media.kind === "redacted") {
+      setMediaState("external");
+      return;
+    }
+    setMediaState("loading");
     try {
       const stored = await repository.getMedia();
       const resolved = await resolveStoredMedia(stored);
-      if (resolved.permissionState === 'permission') {
-        setMediaState('permission');
+      if (resolved.permissionState === "permission") {
+        setMediaState("permission");
         return;
       }
-      if (resolved.permissionState === 'unavailable') {
-        setMediaState('unavailable');
+      if (resolved.permissionState === "unavailable") {
+        setMediaState("unavailable");
         return;
       }
       setMedia(resolved);
-      setMediaState('ready');
+      setMediaState("ready");
     } catch (error) {
       if (error instanceof MediaUnavailableError) {
-        setMediaState('unavailable');
+        setMediaState("unavailable");
         setMediaError(error.message);
       } else {
-        setMediaState('unavailable');
+        setMediaState("unavailable");
         setMediaError(toErrorMessage(error));
       }
     }
@@ -160,24 +213,29 @@ export function useReviewStation(repository: ProjectRepository): ReviewStationAp
     if (activeProjectId) void loadMedia();
   }, [activeProjectId, loadMedia]);
 
-  const withProcessing = useCallback(async <T,>(work: () => Promise<T>): Promise<T> => {
-    setProcessing(true);
-    setStorageError(null);
-    try {
-      const result = await work();
-      await refresh();
-      return result;
-    } catch (error) {
-      if (error instanceof StorageQuotaError || isQuotaError(error)) {
-        setStorageError('本地存储空间不足。Chromium 可改用文件句柄模式，或删除旧项目/媒体后重试。');
-      } else {
-        setStorageError(toErrorMessage(error));
+  const withProcessing = useCallback(
+    async <T>(work: () => Promise<T>): Promise<T> => {
+      setProcessing(true);
+      setStorageError(null);
+      try {
+        const result = await work();
+        await refresh();
+        return result;
+      } catch (error) {
+        if (error instanceof StorageQuotaError || isQuotaError(error)) {
+          setStorageError(
+            "本地存储空间不足。Chromium 可改用文件句柄模式，或删除旧项目/媒体后重试。",
+          );
+        } else {
+          setStorageError(toErrorMessage(error));
+        }
+        throw error;
+      } finally {
+        setProcessing(false);
       }
-      throw error;
-    } finally {
-      setProcessing(false);
-    }
-  }, [refresh]);
+    },
+    [refresh],
+  );
 
   const createProject = useCallback(
     async (name: string, file: File, handle?: FileSystemFileHandle) => {
@@ -186,7 +244,7 @@ export function useReviewStation(repository: ProjectRepository): ReviewStationAp
         setActiveProjectId(id);
       });
     },
-    [repository, withProcessing]
+    [repository, withProcessing],
   );
 
   const openProject = useCallback(
@@ -196,7 +254,7 @@ export function useReviewStation(repository: ProjectRepository): ReviewStationAp
       setActiveProjectId(projectId);
       lastSavedPosition.current = repository.current.position;
     },
-    [repository, withProcessing]
+    [repository, withProcessing],
   );
 
   const closeProject = useCallback(() => {
@@ -204,21 +262,29 @@ export function useReviewStation(repository: ProjectRepository): ReviewStationAp
     repository.closeProject();
     setActiveProjectId(null);
     setMedia(null);
-    setMediaState('idle');
+    setMediaState("idle");
     setSelectedAnnotationId(null);
     void refresh();
   }, [media, refresh, repository]);
 
-  const reportPlaybackSeconds = useCallback((seconds: number) => {
-    const next = microsecondsFromSeconds(seconds);
-    setPosition(next);
-    const now = Date.now();
-    if (next !== lastSavedPosition.current && now - lastPersistAt.current > 5000) {
-      lastPersistAt.current = now;
-      lastSavedPosition.current = next;
-      void repository.setPosition(next).catch((error) => setStorageError(toErrorMessage(error)));
-    }
-  }, [repository]);
+  const reportPlaybackSeconds = useCallback(
+    (seconds: number) => {
+      const next = microsecondsFromSeconds(seconds);
+      setPosition(next);
+      const now = Date.now();
+      if (
+        next !== lastSavedPosition.current &&
+        now - lastPersistAt.current > 5000
+      ) {
+        lastPersistAt.current = now;
+        lastSavedPosition.current = next;
+        void repository
+          .setPosition(next)
+          .catch((error) => setStorageError(toErrorMessage(error)));
+      }
+    },
+    [repository],
+  );
 
   const persistPosition = useCallback(
     async (value: string) => {
@@ -232,10 +298,10 @@ export function useReviewStation(repository: ProjectRepository): ReviewStationAp
         setStorageError(toErrorMessage(error));
       }
     },
-    [refresh, repository]
+    [refresh, repository],
   );
 
-  const addAnnotation = useCallback<ReviewStationApi['addAnnotation']>(
+  const addAnnotation = useCallback<ReviewStationApi["addAnnotation"]>(
     async (input) => {
       await withProcessing(() =>
         repository.addAnnotation({
@@ -244,39 +310,41 @@ export function useReviewStation(repository: ProjectRepository): ReviewStationAp
           author: input.author,
           status: input.status,
           tags: input.tags,
-          body: input.body
-        })
+          body: input.body,
+        }),
       );
     },
-    [repository, withProcessing]
+    [repository, withProcessing],
   );
 
-  const updateAnnotation = useCallback<ReviewStationApi['updateAnnotation']>(
+  const updateAnnotation = useCallback<ReviewStationApi["updateAnnotation"]>(
     async (id, patch) => {
       await withProcessing(() => repository.updateAnnotation(id, patch));
     },
-    [repository, withProcessing]
+    [repository, withProcessing],
   );
 
   const deleteAnnotation = useCallback(
     async (id: string) => {
       await withProcessing(() => repository.deleteAnnotation(id));
     },
-    [repository, withProcessing]
+    [repository, withProcessing],
   );
 
   const resolveConflict = useCallback(
     async (annotationId: string, annotation: Annotation) => {
-      await withProcessing(() => repository.resolveConflict(annotationId, annotation));
+      await withProcessing(() =>
+        repository.resolveConflict(annotationId, annotation),
+      );
     },
-    [repository, withProcessing]
+    [repository, withProcessing],
   );
 
   return {
     loadState,
     projects,
     activeProjectId,
-    activeProjectName: current.project?.name ?? '',
+    activeProjectName: current.project?.name ?? "",
     operations: repository.allOperations,
     visibleAnnotations,
     allAnnotations,
@@ -302,7 +370,7 @@ export function useReviewStation(repository: ProjectRepository): ReviewStationAp
     addAnnotation,
     updateAnnotation,
     deleteAnnotation,
-    resolveConflict
+    resolveConflict,
   };
 }
 

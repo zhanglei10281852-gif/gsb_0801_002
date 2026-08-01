@@ -1,9 +1,19 @@
-import type { ProjectMediaReference } from "./operations";
+import type { MicrosecondString } from "./time";
+import type { ProjectInfo, ProjectMediaReference } from "./operations";
 import type { Operation } from "./operations";
 
 export const REVIEW_PACKAGE_FORMAT =
   "application/vnd.local-media-review.package+json";
 export const REVIEW_PACKAGE_VERSION = 2;
+export type ReviewPackageKind = "full" | "redacted" | "redacted-feedback";
+
+export interface RedactedPackageSource {
+  projectId: string;
+  snapshotId: string;
+  snapshotLabel: string;
+  sourcePackageId?: string;
+  sourceHeadIds: string[];
+}
 
 export interface MediaFingerprint {
   algorithm: "sha-256";
@@ -24,6 +34,8 @@ export interface ReviewPackageManifest {
     name: string;
     createdAt: string;
     media: ProjectMediaReference;
+    timelineDuration?: MicrosecondString;
+    redactedFrom?: ProjectInfo["redactedFrom"];
   };
   mediaFingerprint: MediaFingerprint;
   operationCount: number;
@@ -31,6 +43,8 @@ export interface ReviewPackageManifest {
   operationsChecksum: string;
   lineage: string[];
   approvedSnapshotIds: string[];
+  packageKind?: ReviewPackageKind;
+  redactedFrom?: RedactedPackageSource;
 }
 
 export interface ReviewPackage {

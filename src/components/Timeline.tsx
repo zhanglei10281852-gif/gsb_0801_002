@@ -12,6 +12,7 @@ interface TimelineProps {
   annotations: Annotation[];
   snapshots: ApprovalSnapshot[];
   position: MicrosecondString;
+  timelineDuration?: MicrosecondString;
   onSeek(position: MicrosecondString): void;
   onSelect(id: string): void;
   onSelectSnapshot(id: string): void;
@@ -22,6 +23,7 @@ export function Timeline({
   annotations,
   snapshots,
   position,
+  timelineDuration,
   onSeek,
   onSelect,
   onSelectSnapshot,
@@ -33,6 +35,10 @@ export function Timeline({
   );
 
   useEffect(() => {
+    if (timelineDuration) {
+      setDurationMicros(timelineDuration);
+      return;
+    }
     const media = document.querySelector<HTMLMediaElement>("video, audio");
     if (!media) return;
     const update = () => {
@@ -51,7 +57,7 @@ export function Timeline({
       media.removeEventListener("loadedmetadata", update);
       media.removeEventListener("durationchange", update);
     };
-  }, []);
+  }, [timelineDuration]);
 
   const playheadPercent = useMemo(() => {
     const duration = BigInt(durationMicros);

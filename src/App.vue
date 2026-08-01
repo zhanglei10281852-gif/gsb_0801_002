@@ -7,6 +7,7 @@ import StateView from './components/StateView.vue';
 import AnnotationEditor from './components/AnnotationEditor.vue';
 import ConflictPanel from './components/ConflictPanel.vue';
 import PackagePanel from './components/PackagePanel.vue';
+import ApprovalPanel from './components/ApprovalPanel.vue';
 import {
   ANNOTATION_STATUSES,
   type Annotation,
@@ -36,6 +37,11 @@ const {
   importProgress,
   pendingPackage,
   packageError,
+  lastMergeResult,
+  approvals,
+  activeApproval,
+  compareSnapshotId,
+  comparisonDiff,
 } = storeToRefs(store);
 
 const mediaEl = ref<HTMLMediaElement | null>(null);
@@ -199,6 +205,18 @@ function closePackagePanel(): void {
   store.dismissImport();
 }
 
+function doApprove(): void {
+  const label = window.prompt('审批快照名称（如 v1 现场初审）：', `审批 ${new Date().toLocaleDateString()}`);
+  if (label === null) return;
+  const note = window.prompt('审批说明（可留空）：', '') ?? '';
+  store.approve(label, note);
+}
+
+function doWithdraw(approvalId: string): void {
+  const note = window.prompt('撤回说明（可留空）：', '') ?? '';
+  store.withdrawApproval(approvalId, note);
+}
+
 const showPackagePanel = ref(false);
 const isVideo = computed(() => project.value?.media?.kind !== 'audio');
 const showWorkspace = computed(
@@ -348,6 +366,16 @@ const showWorkspace = computed(
       <aside class="side-col">
         <ConflictPanel :conflicts="conflicts" @keep="resolveKeep" @apply="resolveApply" />
 
+        <ApprovalPanel
+          :approvals="approvals"
+          :active-approval-id="activeApproval?.id ?? null"
+          :compare-selected-id="compareSnapshotId"
+          :comparison="comparisonDiff"
+          @approve="doApprove"
+          @withdraw="doWithdraw"
+          @select="(id) => store.setCompareSnapshot(id)"
+        />
+
         <div class="panel">
           <h3>按状态筛选</h3>
           <div class="filters">
@@ -436,6 +464,7 @@ const showWorkspace = computed(
       :pending="pendingPackage"
       :progress="importProgress"
       :error="packageError"
+      :merge-result="lastMergeResult"
       @confirm="store.confirmImport()"
       @pause="store.pauseImport()"
       @resume="store.resumeImport()"

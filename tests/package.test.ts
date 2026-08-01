@@ -77,6 +77,7 @@ async function authorSourcePackage(): Promise<ReviewPackage> {
     },
     ops: s.getOps(),
     provenance: PROVENANCE,
+    lineage: { packageId: 'pkg-a', parents: [], approvedIds: [] },
   });
 }
 
@@ -247,12 +248,18 @@ describe('review package: pause / resume / crash safety', () => {
     }
 
     // Clear the fault and resume: it finishes without duplicating anything.
+    // On completion the importer also appends exactly one lineage.mark merge
+    // marker, so the final log is all package ops + that single marker.
     faulty.clearFaults();
     const resumed = await importer.run();
     expect(resumed.status).toBe('complete');
     const finalLog = await inner.readLog('proj-1');
-    expect(finalLog.length).toBe(pkg.ops.length);
-    expect(new Set(finalLog.map((o) => o.opId)).size).toBe(pkg.ops.length);
+    const nonMarker = finalLog.filter((o) => o.kind !== 'lineage.mark');
+    const markers = finalLog.filter((o) => o.kind === 'lineage.mark');
+    expect(nonMarker.length).toBe(pkg.ops.length);
+    expect(markers.length).toBe(1);
+    // No duplicate opIds anywhere.
+    expect(new Set(finalLog.map((o) => o.opId)).size).toBe(finalLog.length);
   });
 });
 
@@ -277,6 +284,7 @@ describe('review package: cross-machine merge + conflicts', () => {
       media: base.media,
       ops: sessB.getOps(),
       provenance: { ...PROVENANCE, exportedBy: 'Crew B', exportedByOrigin: 'winB' },
+      lineage: { packageId: 'pkg-b', parents: ['pkg-a'], approvedIds: [] },
     });
 
     // Meanwhile Crew A (original storage) also edits the SAME annotation, then

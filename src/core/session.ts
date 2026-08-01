@@ -192,6 +192,67 @@ export class ProjectSession {
     });
   }
 
+  /**
+   * Freeze the current state into an immutable approval snapshot. Returns the
+   * new approvalId. Anchored to the current appliedSeq so it points to an exact
+   * log frontier. The CONTENT approved (annotations + media) is captured here,
+   * at approval time on the approver's machine, and carried inside the op — so
+   * the reducer stores exactly what was seen rather than re-deriving it from
+   * replay position. This keeps the snapshot immutable even if a package built
+   * from an older version is merged in later with lower-seq ops.
+   */
+  async approve(label: string, note: string): Promise<string> {
+    const approvalId = `apr-${newId()}`;
+    const project = this.state.project;
+    const basedOnSeq = project?.appliedSeq ?? 0;
+    // Deep copy the live annotations + media so nothing shared with the live
+    // state can later mutate the frozen payload. Time points stay canonical
+    // integer micros (plain string clone).
+    const annotations: Record<string, Annotation> = {};
+    for (const [id, a] of Object.entries(project?.annotations ?? {})) {
+      annotations[id] = { ...a, tags: [...a.tags] };
+    }
+    const media = project?.media ? { ...project.media } : null;
+    await this.append({
+      kind: 'approval.create',
+      approvalId,
+      label,
+      note,
+      basedOnSeq,
+      annotations,
+      media,
+      ...this.envelope(),
+    });
+    return approvalId;
+  }
+
+  /** Withdraw a previously-created approval (kept for traceability). */
+  async withdrawApproval(approvalId: string, note: string): Promise<void> {
+    await this.append({
+      kind: 'approval.withdraw',
+      approvalId,
+      note,
+      ...this.envelope(),
+    });
+  }
+
+  /** Record a lineage marker (e.g. after producing an export package). */
+  async markLineage(
+    packageId: string,
+    parents: string[],
+    frontierOpIds: string[],
+    role: 'export' | 'merge',
+  ): Promise<void> {
+    await this.append({
+      kind: 'lineage.mark',
+      packageId,
+      parents,
+      frontierOpIds,
+      role,
+      ...this.envelope(),
+    });
+  }
+
   close(): void {
     this.unsub?.();
     this.unsub = null;

@@ -21,9 +21,12 @@ import {
   serializePackage,
   type MediaFingerprint,
   type PackageProvenance,
+  type PackageLineage,
   type ReviewPackage,
 } from '../core/reviewPackage';
-import { PackageImporter, type ImportProgress } from '../core/importer';
+import { PackageImporter, type ImportProgress, type ImportResult } from '../core/importer';
+import { diffAnnotations, type VersionDiff } from '../core/diff';
+import type { ApprovalSnapshot } from '../core/model';
 
 /**
  * UI-facing store.
@@ -85,6 +88,12 @@ export const useStore = defineStore('review', () => {
   const packageError = ref<string | null>(null);
   /** True while a package is being exported/serialized. */
   const exporting = ref(false);
+  /** Summary of the last completed import merge (classification + approved diff). */
+  const lastMergeResult = ref<ImportResult | null>(null);
+
+  // --- Approval + comparison state ---
+  /** The snapshot currently selected for version comparison (id). */
+  const compareSnapshotId = ref<string | null>(null);
 
   // Non-reactive infrastructure kept in shallowRefs to avoid deep proxying.
   const adapter = shallowRef<StorageAdapter | null>(null);
@@ -123,6 +132,34 @@ export const useStore = defineStore('review', () => {
         : all.filter((a) => statusFilter.value.has(a.status));
     return filtered.sort((a, b) => (BigInt(a.start) < BigInt(b.start) ? -1 : 1));
   });
+
+  /** Approval snapshots on the project (newest last), for the timeline UI. */
+  const approvals = computed<ApprovalSnapshot[]>(() => project.value?.approvals ?? []);
+
+  /** The latest non-withdrawn approval, or null. */
+  const activeApproval = computed<ApprovalSnapshot | null>(() => {
+    const list = project.value?.approvals ?? [];
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (!list[i].withdrawn) return list[i];
+    }
+    return null;
+  });
+
+  /**
+   * Diff of the current live annotations against the snapshot selected for
+   * comparison (or the active approval when none is explicitly selected). All
+   * positions are canonical integer micros — the diff engine compares bigints.
+   */
+  const comparisonDiff = computed<{ snapshot: ApprovalSnapshot; diff: VersionDiff } | null>(
+    () => {
+      if (!project.value) return null;
+      const id = compareSnapshotId.value ?? activeApproval.value?.id ?? null;
+      if (!id) return null;
+      const snap = project.value.approvals.find((a) => a.id === id);
+      if (!snap) return null;
+      return { snapshot: snap, diff: diffAnnotations(snap.annotations, project.value.annotations) };
+    },
+  );
 
   function applySessionState(s: SessionState): void {
     project.value = s.project;
@@ -326,6 +363,33 @@ export const useStore = defineStore('review', () => {
     }
   }
 
+  // --- Approvals + version comparison ---------------------------------------
+
+  /** Freeze the current state as an immutable approval snapshot. */
+  async function approve(label: string, note: string): Promise<void> {
+    if (!session.value) return;
+    try {
+      await session.value.approve(label || `审批 ${new Date().toLocaleString()}`, note);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  /** Withdraw an approval (content stays frozen for the audit trail). */
+  async function withdrawApproval(approvalId: string, note: string): Promise<void> {
+    if (!session.value) return;
+    try {
+      await session.value.withdrawApproval(approvalId, note);
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  /** Select which approval snapshot the comparison view diffs against. */
+  function setCompareSnapshot(id: string | null): void {
+    compareSnapshotId.value = id;
+  }
+
   function toggleStatusFilter(status: AnnotationStatus): void {
     const next = new Set(statusFilter.value);
     if (next.has(status)) next.delete(status);
@@ -389,11 +453,27 @@ export const useStore = defineStore('review', () => {
         exportedAt: Date.now(),
         tool: 'Local Media Review Station',
       };
+      // Mint a fresh package id and record it in the genealogy. Parents are the
+      // package ids we already knew (prior exports/merges), so a receiver can
+      // find the common ancestor of a branch built from this or an older export.
+      const packageId = `pkg-${newId()}`;
+      const parents = proj.lineage.map((l) => l.packageId);
+      const approvedIds = proj.approvals.filter((a) => !a.withdrawn).map((a) => a.id);
+      // Persist our own lineage marker BEFORE building, so the exported log
+      // carries it and future merges see this package as an ancestor.
+      await session.value.markLineage(
+        packageId,
+        parents,
+        session.value.getOps().map((o) => o.opId),
+        'export',
+      );
+      const lineage: PackageLineage = { packageId, parents, approvedIds };
       const pkg = buildPackage({
         project: { id: proj.id, name: proj.name, createdAt: proj.createdAt },
         media,
         ops: session.value.getOps(),
         provenance,
+        lineage,
       });
       const blob = new Blob([serializePackage(pkg)], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
@@ -452,13 +532,18 @@ export const useStore = defineStore('review', () => {
         (p) => {
           importProgress.value = p;
         },
+        undefined,
+        { origin, author: author.value },
       );
       const result = await importer.value.run();
+      lastMergeResult.value = result;
       await refreshProjectList();
       pendingPackage.value = null;
 
       if (result.status === 'complete' || result.status === 'paused') {
-        // Open the merged project so the user sees results + any conflicts.
+        // Open the merged project so the user sees results + any conflicts. The
+        // import merges as a BRANCH (append + dedup) and never overwrites the
+        // current project; branch classification + approved diff are in result.
         await openProject(targetId);
         if (result.status === 'paused') {
           errorMessage.value = '导入已暂停，可稍后继续。';
@@ -542,8 +627,13 @@ export const useStore = defineStore('review', () => {
     pendingPackage,
     packageError,
     exporting,
+    lastMergeResult,
+    compareSnapshotId,
     // getters
     visibleAnnotations,
+    approvals,
+    activeApproval,
+    comparisonDiff,
     // actions
     init,
     setAuthor,
@@ -559,6 +649,9 @@ export const useStore = defineStore('review', () => {
     updateAnnotation,
     deleteAnnotation,
     resolveConflict,
+    approve,
+    withdrawApproval,
+    setCompareSnapshot,
     toggleStatusFilter,
     clearStatusFilter,
     setActive,

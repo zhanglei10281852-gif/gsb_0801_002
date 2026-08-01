@@ -1,19 +1,24 @@
 <script setup lang="ts">
 import type { ReviewPackage } from '../core/reviewPackage';
-import type { ImportProgress } from '../core/importer';
+import type { ImportProgress, ImportResult } from '../core/importer';
+import { formatClock } from '../core/micros';
 
 /**
  * Package handoff dialog. Shows, in order:
  *   1. a verification error if the picked file is corrupt/unsupported;
  *   2. the staged package's PROVENANCE (who exported it, when, op count, media
  *      fingerprint) so the user can see where it came from before applying;
- *   3. live IMPORT PROGRESS with pause/resume for large packages.
+ *   3. live IMPORT PROGRESS with pause/resume for large packages;
+ *   4. a MERGE SUMMARY once done: how the package related to local history
+ *      (branch / fast-forward), the common ancestor, and the diff of the merged
+ *      result against the current approved snapshot — never an overwrite.
  * All persistence is driven by the store; this component only renders + emits.
  */
 defineProps<{
   pending: ReviewPackage | null;
   progress: ImportProgress | null;
   error: string | null;
+  mergeResult: ImportResult | null;
 }>();
 
 const emit = defineEmits<{
@@ -31,6 +36,13 @@ function pct(p: ImportProgress): number {
   if (p.total <= 0) return 100;
   return Math.round((p.applied / p.total) * 100);
 }
+
+const CLASS_LABEL: Record<string, string> = {
+  fresh: '全新项目',
+  'up-to-date': '已是最新（无新增）',
+  'fast-forward': '线性扩展',
+  branch: '分支合并（基于较旧版本）',
+};
 </script>
 
 <template>
@@ -64,6 +76,81 @@ function pct(p: ImportProgress): number {
         <div v-if="progress.message" class="banner warn">
           <span>{{ progress.message }}</span>
         </div>
+
+        <!-- Merge summary once the branch merge settled (never an overwrite) -->
+        <template v-if="progress.status === 'complete' && mergeResult">
+          <div class="field" v-if="mergeResult.analysis">
+            <label>合并方式</label>
+            <div>{{ CLASS_LABEL[mergeResult.analysis.classification] ?? mergeResult.analysis.classification }}</div>
+            <div style="color: var(--text-dim); font-size: 12px">
+              共同祖先：
+              <span class="mono">{{ mergeResult.analysis.commonAncestorPackageId ?? '（无，作为新分支引入）' }}</span>
+            </div>
+            <div style="color: var(--text-dim); font-size: 12px">
+              新增 {{ mergeResult.analysis.incomingNewOpIds.length }} 条 · 本地独有
+              {{ mergeResult.analysis.localOnlyOpIds.length }} 条
+            </div>
+            <div
+              v-if="mergeResult.analysis.behindApproval"
+              class="banner warn"
+              style="margin-top: 6px"
+            >
+              ⚠️ 该包基于已批准快照之前的版本制作，已作为分支合并，未覆盖当前项目。
+            </div>
+          </div>
+
+          <div
+            class="field"
+            v-if="mergeResult.approvedDiff && mergeResult.approvedDiff.diff"
+          >
+            <label>
+              与已批准快照「{{ mergeResult.approvedDiff.approvalLabel }}」的差异
+            </label>
+            <div
+              v-if="mergeResult.approvedDiff.diff.identical"
+              style="color: var(--ok); font-size: 13px"
+            >
+              与已批准内容一致，无差异。
+            </div>
+            <div v-else class="diff-list">
+              <div
+                v-for="d in mergeResult.approvedDiff.diff.added"
+                :key="'a-' + d.id"
+                class="diff-row added"
+              >
+                <span class="diff-badge">新增</span>
+                <span class="mono">{{ formatClock(d.target!.start) }}</span>
+                <span class="diff-text">{{ d.target!.body || '（无内容）' }}</span>
+              </div>
+              <div
+                v-for="d in mergeResult.approvedDiff.diff.removed"
+                :key="'r-' + d.id"
+                class="diff-row removed"
+              >
+                <span class="diff-badge">删除</span>
+                <span class="mono">{{ formatClock(d.base!.start) }}</span>
+                <span class="diff-text">{{ d.base!.body || '（无内容）' }}</span>
+              </div>
+              <div
+                v-for="d in mergeResult.approvedDiff.diff.modified"
+                :key="'m-' + d.id"
+                class="diff-row modified"
+              >
+                <span class="diff-badge">修改</span>
+                <span class="mono">{{ formatClock(d.target!.start) }}</span>
+                <span class="diff-text">{{ d.changes.map((c) => c.field).join('、') }}</span>
+              </div>
+            </div>
+          </div>
+
+          <div
+            v-if="mergeResult.conflicts.length > 0"
+            class="banner warn"
+          >
+            ⚠️ 有 {{ mergeResult.conflicts.length }} 处并发修改需在冲突面板人工处理。
+          </div>
+        </template>
+
         <div class="row-gap" style="justify-content: flex-end">
           <button
             v-if="progress.status === 'running'"
@@ -154,5 +241,41 @@ function pct(p: ImportProgress): number {
   height: 100%;
   background: var(--accent);
   transition: width 0.2s ease;
+}
+.diff-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 200px;
+  overflow: auto;
+}
+.diff-row {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-size: 13px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.diff-row.added {
+  border-left: 3px solid var(--ok);
+}
+.diff-row.removed {
+  border-left: 3px solid var(--danger);
+}
+.diff-row.modified {
+  border-left: 3px solid var(--warn);
+}
+.diff-badge {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+.diff-text {
+  color: var(--text-dim);
 }
 </style>

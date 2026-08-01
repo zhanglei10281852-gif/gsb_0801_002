@@ -63,6 +63,42 @@ export interface MediaRef {
   kind: 'video' | 'audio';
 }
 
+/**
+ * An immutable approval snapshot: a frozen, deep copy of the annotations (and
+ * media ref) at the moment of approval. Once created it is NEVER mutated by
+ * later ops — subsequent edits form new revisions on the live project, and the
+ * snapshot remains a traceable record of exactly what was approved. Withdrawing
+ * an approval flips `withdrawn` but keeps the frozen content for the audit
+ * trail. All time points inside remain canonical integer micros.
+ */
+export interface ApprovalSnapshot {
+  id: string;
+  label: string;
+  note: string;
+  approvedBy: string;
+  approvedAt: number;
+  /** The appliedSeq frontier this snapshot froze. */
+  basedOnSeq: number;
+  /** Deep-frozen copy of the annotations at approval time. */
+  annotations: Record<string, Annotation>;
+  /** Frozen media ref (or null). */
+  media: MediaRef | null;
+  withdrawn: boolean;
+  withdrawnBy: string | null;
+  withdrawnAt: number | null;
+  withdrawNote: string | null;
+}
+
+/** One recorded package in the project's genealogy (see LineageMarkOp). */
+export interface LineageEntry {
+  packageId: string;
+  parents: string[];
+  frontierOpIds: string[];
+  role: 'export' | 'merge';
+  at: number;
+  by: string;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -73,6 +109,10 @@ export interface Project {
   annotations: Record<string, Annotation>;
   /** Highest op sequence number folded into this materialized state. */
   appliedSeq: number;
+  /** Approval snapshots in creation order (immutable once approved). */
+  approvals: ApprovalSnapshot[];
+  /** Accumulated package genealogy for lineage-aware branch merges. */
+  lineage: LineageEntry[];
 }
 
 export function emptyProject(id: string, name: string, createdAt: number): Project {
@@ -84,5 +124,7 @@ export function emptyProject(id: string, name: string, createdAt: number): Proje
     playhead: '0',
     annotations: {},
     appliedSeq: 0,
+    approvals: [],
+    lineage: [],
   };
 }

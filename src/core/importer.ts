@@ -1,6 +1,13 @@
 import { compareOps, type Operation } from './oplog';
 import { reduce, type Conflict } from './reducer';
 import type { ReviewPackage } from './reviewPackage';
+import {
+  analyzeMerge,
+  diffMergedAgainstApproved,
+  type ApprovedDiffResult,
+  type MergeAnalysis,
+} from './lineage';
+import { newId } from './ids';
 import type {
   ImportLedger,
   OpRecord,
@@ -46,6 +53,10 @@ export interface ImportResult {
   total: number;
   /** Conflicts requiring manual handling after the merge settled. */
   conflicts: Conflict[];
+  /** How the package related to local history (branch, fast-forward, …). */
+  analysis?: MergeAnalysis;
+  /** Diff of the merged result vs the current approved snapshot, if any. */
+  approvedDiff?: ApprovedDiffResult;
   message?: string;
 }
 
@@ -56,6 +67,7 @@ const DEFAULT_CHUNK = 200;
 export class PackageImporter {
   private paused = false;
   private progress: ImportProgress;
+  private analysis: MergeAnalysis | null = null;
 
   constructor(
     private readonly pkg: ReviewPackage,
@@ -63,6 +75,11 @@ export class PackageImporter {
     private readonly storage: StorageAdapter,
     private readonly onProgress: ProgressListener,
     private readonly chunkSize: number = DEFAULT_CHUNK,
+    /** Identity used to author the lineage.mark op recorded after merge. */
+    private readonly mergedBy: { origin: string; author: string } = {
+      origin: 'importer',
+      author: 'importer',
+    },
   ) {
     this.progress = {
       checksum: pkg.checksum,
@@ -83,6 +100,11 @@ export class PackageImporter {
     return this.progress;
   }
 
+  /** The merge classification computed at the start of the run (if any). */
+  getAnalysis(): MergeAnalysis | null {
+    return this.analysis;
+  }
+
   /**
    * Run (or resume) the import to completion or until paused. Safe to call
    * repeatedly: it reads the durable ledger to find where to continue and skips
@@ -92,6 +114,15 @@ export class PackageImporter {
     this.paused = false;
     // Ops in canonical order so the resume cursor is meaningful and stable.
     const ordered = [...this.pkg.ops].sort(compareOps);
+
+    // Classify the package against our CURRENT local history BEFORE merging, so
+    // a branch built from an older version is recognised via the genealogy and
+    // handled as a branch merge rather than an overwrite.
+    if (!this.analysis) {
+      const localLog = await this.storage.readLog(this.targetProjectId);
+      const { project: localProject } = reduce(localLog);
+      this.analysis = analyzeMerge(localProject, localLog, this.pkg);
+    }
 
     // Resume from a prior ledger if one exists for this exact package.
     let ledger = await this.storage.getImportLedger(this.pkg.checksum);
@@ -126,6 +157,7 @@ export class PackageImporter {
             applied: this.progress.applied,
             total: this.progress.total,
             conflicts: await this.currentConflicts(),
+            analysis: this.analysis ?? undefined,
           };
         }
 
@@ -151,8 +183,17 @@ export class PackageImporter {
         this.emit();
       }
 
-      // Fully applied — settle conflicts and clear the ledger.
-      const conflicts = await this.currentConflicts();
+      // All package ops are applied. Record the merge in the genealogy so future
+      // packages can find THIS as a common ancestor. Idempotent by opId, and it
+      // never overwrites project content — it only appends a lineage marker.
+      await this.recordLineageMerge();
+
+      // Settle conflicts + diff the merged result against the current approved
+      // snapshot, so the user sees exactly what the branch changed relative to
+      // what was approved (approved content itself is never rewritten).
+      const mergedLog = await this.storage.readLog(this.targetProjectId);
+      const conflicts = reduce(mergedLog).conflicts;
+      const approvedDiff = diffMergedAgainstApproved(mergedLog);
       await this.storage.clearImportLedger(this.pkg.checksum);
       this.progress = { ...this.progress, status: 'complete' };
       this.emit();
@@ -161,6 +202,8 @@ export class PackageImporter {
         applied: this.progress.applied,
         total: this.progress.total,
         conflicts,
+        analysis: this.analysis ?? undefined,
+        approvedDiff,
       };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -174,9 +217,51 @@ export class PackageImporter {
         applied: this.progress.applied,
         total: this.progress.total,
         conflicts: await this.currentConflicts(),
+        analysis: this.analysis ?? undefined,
         message,
       };
     }
+  }
+
+  /**
+   * Append a lineage.mark op recording that we merged this package. Uses the
+   * batch primitive so it lands atomically and de-dups by opId on replay. The
+   * op's seq is placed after everything currently in the log to keep order.
+   */
+  private async recordLineageMerge(): Promise<void> {
+    const log = await this.storage.readLog(this.targetProjectId);
+    // Skip if we already recorded this merge (idempotent resume/re-import).
+    const alreadyMarked = log.some(
+      (o) => o.kind === 'lineage.mark' && o.packageId === this.pkg.lineage.packageId,
+    );
+    if (alreadyMarked) return;
+    const maxSeq = log.reduce((m, o) => Math.max(m, o.seq), 0);
+    const markOp: Operation = {
+      kind: 'lineage.mark',
+      opId: newId(),
+      seq: maxSeq + 1,
+      origin: this.mergedBy.origin,
+      author: this.mergedBy.author,
+      ts: Date.now(),
+      packageId: this.pkg.lineage.packageId,
+      parents: [...this.pkg.lineage.parents],
+      frontierOpIds: this.pkg.ops.map((o) => o.opId),
+      role: 'merge',
+    };
+    const ledger: ImportLedger = {
+      checksum: this.pkg.checksum,
+      targetProjectId: this.targetProjectId,
+      total: this.pkg.ops.length,
+      applied: this.pkg.ops.length,
+      source: this.pkg.provenance.exportedBy,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      status: 'complete',
+    };
+    await this.storage.appendOpsBatch(
+      [{ projectId: this.targetProjectId, op: markOp }],
+      ledger,
+    );
   }
 
   /**

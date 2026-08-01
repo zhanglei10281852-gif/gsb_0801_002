@@ -1,5 +1,5 @@
 import type { Micros } from './micros';
-import type { AnnotationStatus } from './model';
+import type { Annotation, AnnotationStatus, MediaRef } from './model';
 
 /**
  * Operation log (write model)
@@ -30,7 +30,10 @@ export type OpKind =
   | 'annotation.create'
   | 'annotation.update'
   | 'annotation.delete'
-  | 'conflict.resolve';
+  | 'conflict.resolve'
+  | 'approval.create'
+  | 'approval.withdraw'
+  | 'lineage.mark';
 
 interface BaseOp {
   /** Globally unique op id (uuid). Enables idempotent de-dup across windows. */
@@ -127,6 +130,57 @@ export interface ConflictResolveOp extends BaseOp {
   patch?: AnnotationPatch;
 }
 
+/**
+ * Freezes a traceable approval snapshot. The frozen CONTENT (annotations +
+ * media) is captured on the authoring machine at approval time and carried
+ * INSIDE this op. The reducer stores that payload verbatim rather than
+ * re-deriving it from replay position — so the snapshot is truly immutable and
+ * independent of later merges (a package built from an older version, merged in
+ * afterwards, can never retroactively alter what was approved). Anchored to
+ * `basedOnSeq` for traceability back to the log frontier at approval.
+ */
+export interface ApprovalCreateOp extends BaseOp {
+  kind: 'approval.create';
+  /** Stable id for this approval, never reused. */
+  approvalId: string;
+  /** Human label, e.g. "v1 现场初审". */
+  label: string;
+  /** Optional note from the approver. */
+  note: string;
+  /** The appliedSeq frontier this approval freezes. */
+  basedOnSeq: number;
+  /** Immutable frozen content captured at approval time (canonical micros). */
+  annotations: Record<string, Annotation>;
+  media: MediaRef | null;
+}
+
+/** Marks a previously-created approval as withdrawn (kept for traceability). */
+export interface ApprovalWithdrawOp extends BaseOp {
+  kind: 'approval.withdraw';
+  approvalId: string;
+  note: string;
+}
+
+/**
+ * Records package lineage so a receiving machine can identify the common
+ * ancestor of an incoming package built from an older version, and merge it as
+ * a branch instead of overwriting. Appended when a project is exported (self
+ * lineage) and when a foreign package is merged (records the merged package's
+ * id + its parents). The accumulated set of package ids forms the "package
+ * genealogy" the brief refers to.
+ */
+export interface LineageMarkOp extends BaseOp {
+  kind: 'lineage.mark';
+  /** The package id being recorded. */
+  packageId: string;
+  /** Package ids this package descends from (its known ancestors). */
+  parents: string[];
+  /** The op frontier the package captured (opIds it contained). */
+  frontierOpIds: string[];
+  /** 'export' = we produced it; 'merge' = we merged a foreign package. */
+  role: 'export' | 'merge';
+}
+
 export type Operation =
   | ProjectCreateOp
   | MediaAttachOp
@@ -135,7 +189,10 @@ export type Operation =
   | AnnotationCreateOp
   | AnnotationUpdateOp
   | AnnotationDeleteOp
-  | ConflictResolveOp;
+  | ConflictResolveOp
+  | ApprovalCreateOp
+  | ApprovalWithdrawOp
+  | LineageMarkOp;
 
 export function isMutationWithBaseRev(
   op: Operation,

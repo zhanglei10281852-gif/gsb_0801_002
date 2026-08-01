@@ -26,7 +26,7 @@ import { canonicalize, fnv1a64Hex } from './hash';
  */
 
 export const PACKAGE_FORMAT = 'mrvpkg';
-export const PACKAGE_VERSION = 1;
+export const PACKAGE_VERSION = 2;
 
 export interface MediaFingerprint {
   mediaId: string;
@@ -50,6 +50,20 @@ export interface PackageProvenance {
   tool: string;
 }
 
+/**
+ * Package genealogy. Every export mints a fresh `packageId` and records the
+ * `parents` — the package ids this project already knew about (from prior
+ * exports/merges). Walking parents lets a receiver find the COMMON ANCESTOR of
+ * an incoming package that was built from an older version, so it can merge it
+ * as a branch instead of overwriting. `approvedIds` lists the approval snapshot
+ * ids known at export time, so the receiver can relate the branch to approvals.
+ */
+export interface PackageLineage {
+  packageId: string;
+  parents: string[];
+  approvedIds: string[];
+}
+
 export interface PackageBody {
   format: typeof PACKAGE_FORMAT;
   version: number;
@@ -60,6 +74,7 @@ export interface PackageBody {
   };
   media: MediaFingerprint | null;
   provenance: PackageProvenance;
+  lineage: PackageLineage;
   /** Total ops carried; lets a receiver show progress before parsing all. */
   opCount: number;
   /** The complete, ordered operation log. */
@@ -96,6 +111,7 @@ export interface BuildPackageInput {
   media: MediaFingerprint | null;
   ops: Operation[];
   provenance: PackageProvenance;
+  lineage: PackageLineage;
 }
 
 /** Assemble a signed (checksummed) review package. */
@@ -106,6 +122,7 @@ export function buildPackage(input: BuildPackageInput): ReviewPackage {
     project: input.project,
     media: input.media,
     provenance: input.provenance,
+    lineage: input.lineage,
     opCount: input.ops.length,
     ops: input.ops,
   };
@@ -162,6 +179,14 @@ export function verify(parsed: unknown): PackageVerification {
   }
   if (!Array.isArray(p.ops)) {
     return { ok: false, reason: 'malformed-ops', message: '操作记录缺失或损坏' };
+  }
+  if (
+    !p.lineage ||
+    typeof p.lineage !== 'object' ||
+    typeof (p.lineage as PackageLineage).packageId !== 'string' ||
+    !Array.isArray((p.lineage as PackageLineage).parents)
+  ) {
+    return { ok: false, reason: 'malformed-ops', message: '包谱系信息缺失或损坏' };
   }
   // Every op must at least have the identity/order fields the merge relies on.
   for (const op of p.ops) {

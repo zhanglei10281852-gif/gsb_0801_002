@@ -176,12 +176,98 @@ export function reduce(ops: readonly Operation[]): ReduceResult {
         }
         break;
       }
+      case 'approval.create': {
+        if (!project) break;
+        // Idempotent replay guard.
+        if (project.approvals.some((a) => a.id === op.approvalId)) break;
+        // Freeze the content the APPROVER captured at approval time, carried on
+        // the op itself — NOT re-derived from replay position. This is what makes
+        // the snapshot truly immutable: a package built from an older version and
+        // merged in afterwards may carry ops with a lower Lamport seq that sort
+        // BEFORE this approval, but they can never retroactively alter what was
+        // frozen, because the frozen bytes travel inside the op. The deep copy is
+        // deep-frozen so any accidental rewrite of approved content throws.
+        const frozenAnnotations = deepCloneAnnotations(op.annotations);
+        project.approvals.push({
+          id: op.approvalId,
+          label: op.label,
+          note: op.note,
+          approvedBy: op.author,
+          approvedAt: op.ts,
+          basedOnSeq: op.basedOnSeq,
+          annotations: deepFreeze(frozenAnnotations),
+          media: op.media ? deepFreeze({ ...op.media }) : null,
+          withdrawn: false,
+          withdrawnBy: null,
+          withdrawnAt: null,
+          withdrawNote: null,
+        });
+        break;
+      }
+      case 'approval.withdraw': {
+        if (!project) break;
+        const snap = project.approvals.find((a) => a.id === op.approvalId);
+        if (snap && !snap.withdrawn) {
+          // Flip the flag but keep the frozen content for traceability.
+          snap.withdrawn = true;
+          snap.withdrawnBy = op.author;
+          snap.withdrawnAt = op.ts;
+          snap.withdrawNote = op.note;
+        }
+        break;
+      }
+      case 'lineage.mark': {
+        if (!project) break;
+        // Idempotent: one entry per (packageId, role).
+        if (
+          project.lineage.some(
+            (l) => l.packageId === op.packageId && l.role === op.role,
+          )
+        ) {
+          break;
+        }
+        project.lineage.push({
+          packageId: op.packageId,
+          parents: [...op.parents],
+          frontierOpIds: [...op.frontierOpIds],
+          role: op.role,
+          at: op.ts,
+          by: op.author,
+        });
+        break;
+      }
     }
 
     if (project) project.appliedSeq = op.seq;
   }
 
   return { project, conflicts, maxSeq };
+}
+
+function deepCloneAnnotations(
+  annotations: Record<string, Annotation>,
+): Record<string, Annotation> {
+  const out: Record<string, Annotation> = {};
+  for (const [id, a] of Object.entries(annotations)) {
+    out[id] = { ...a, tags: [...a.tags] };
+  }
+  return out;
+}
+
+/**
+ * Recursively freeze an object graph. Applied to approval snapshots so any
+ * accidental attempt to rewrite approved content throws in dev (strict mode)
+ * instead of silently corrupting the audit trail. Only plain objects/arrays are
+ * traversed; primitive leaves need no freezing.
+ */
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === 'object') {
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+    Object.freeze(value);
+  }
+  return value;
 }
 
 function applyPatch(ann: Annotation, patch: Partial<Annotation> | undefined): void {

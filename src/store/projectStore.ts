@@ -1,20 +1,41 @@
 import type {
   Annotation,
   AnnotationStatus,
+  FingerprintMatch,
+  ImportRecord,
+  ImportSession,
   LoadedProject,
   Microseconds,
   Project,
   ProjectEvent,
   ProjectMeta,
-} from '../types';
-import { createInstanceId, createStableId } from '../lib/id';
-import { compareUs, toUs } from '../lib/time';
-import type { StorageAdapter } from '../storage/adapter';
-import { isQuotaExceeded, QuotaExceededStorageError, StorageError } from '../storage/errors';
-import { detectConflicts, type Conflict } from './conflict';
-import { reduceEvents } from './reducer';
+  ReviewPackage,
+} from "../types";
+import { createInstanceId, createStableId } from "../lib/id";
+import { compareUs, toUs } from "../lib/time";
+import { incrementClock, mergeClocks, type VectorClock } from "../lib/vclock";
+import type { StorageAdapter } from "../storage/adapter";
+import {
+  isQuotaExceeded,
+  QuotaExceededStorageError,
+  StorageError,
+} from "../storage/errors";
+import {
+  buildPackage,
+  computeMediaFingerprint,
+  fingerprintMatches,
+  parseAndVerifyPackage,
+  safePackageFileName,
+  downloadJson,
+  type PackageSummary,
+} from "../transport/package";
+import { detectConflicts, type Conflict } from "./conflict";
+import { reduceEvents } from "./reducer";
 
-export type StoreKind = 'video' | 'audio';
+const APP_VERSION = "1.0.0";
+const IMPORT_BATCH_SIZE = 50;
+
+export type StoreKind = "video" | "audio";
 
 export interface NewProjectInput {
   name: string;
@@ -23,7 +44,7 @@ export interface NewProjectInput {
 }
 
 function fallbackProjectName(file: File): string {
-  return file.name.replace(/\.[^.]+$/, '') || '未命名项目';
+  return file.name.replace(/\.[^.]+$/, "") || "未命名项目";
 }
 
 export interface NewAnnotationInput {
@@ -34,7 +55,7 @@ export interface NewAnnotationInput {
   note: string;
 }
 
-export type StoreErrorKind = 'quota' | 'not-found' | 'fatal';
+export type StoreErrorKind = "quota" | "not-found" | "fatal";
 
 export interface StoreState {
   loading: boolean;
@@ -48,14 +69,16 @@ export interface StoreState {
   /** 非致命告警，例如媒体未能持久化（刷新后会失效） */
   warning: string | null;
   error: { kind: StoreErrorKind; message: string } | null;
+  /** 当前导入会话 */
+  importSession: ImportSession | null;
 }
 
-const BROADCAST_CHANNEL = 'media-review-desk-sync';
+const BROADCAST_CHANNEL = "media-review-desk-sync";
 
 type BroadcastMessage =
-  | { type: 'project-changed'; projectId: string; fromInstance: string }
-  | { type: 'project-created'; fromInstance: string }
-  | { type: 'project-deleted'; projectId: string; fromInstance: string };
+  | { type: "project-changed"; projectId: string; fromInstance: string }
+  | { type: "project-created"; fromInstance: string }
+  | { type: "project-deleted"; projectId: string; fromInstance: string };
 
 type Listener = () => void;
 
@@ -83,18 +106,23 @@ export class ProjectStore {
     mediaMissing: false,
     warning: null,
     error: null,
+    importSession: null,
   };
 
   private listeners = new Set<Listener>();
   private readonly instanceId = createInstanceId();
   private knownSeq = 0;
+  private currentClock: VectorClock = {};
   private channel: BroadcastChannel | null = null;
   private suppressBroadcast = false;
+  private importPkg: ReviewPackage | null = null;
+  private importAbort = false;
 
   constructor(private readonly adapter: StorageAdapter) {
-    if (typeof BroadcastChannel !== 'undefined') {
+    if (typeof BroadcastChannel !== "undefined") {
       this.channel = new BroadcastChannel(BROADCAST_CHANNEL);
-      this.channel.onmessage = (ev: MessageEvent<BroadcastMessage>) => this.onBroadcast(ev.data);
+      this.channel.onmessage = (ev: MessageEvent<BroadcastMessage>) =>
+        this.onBroadcast(ev.data);
     }
   }
 
@@ -107,6 +135,23 @@ export class ProjectStore {
 
   getInstanceId(): string {
     return this.instanceId;
+  }
+
+  /** 构造新事件的公共字段，并把本实例的向量时钟分量 +1 */
+  private nextEventBase(
+    wallClock: number,
+  ): Pick<
+    ProjectEvent,
+    "id" | "seq" | "instanceId" | "baseSeq" | "wallClock" | "vclock"
+  > {
+    return {
+      id: createStableId(),
+      seq: 0,
+      instanceId: this.instanceId,
+      baseSeq: this.knownSeq,
+      wallClock,
+      vclock: incrementClock(this.currentClock, this.instanceId),
+    };
   }
 
   private setState(patch: Partial<StoreState>): void {
@@ -125,14 +170,14 @@ export class ProjectStore {
 
   private onBroadcast(msg: BroadcastMessage): void {
     if (msg.fromInstance === this.instanceId) return;
-    if (msg.type === 'project-created') {
+    if (msg.type === "project-created") {
       void this.refreshProjectList();
-    } else if (msg.type === 'project-deleted') {
+    } else if (msg.type === "project-deleted") {
       void this.refreshProjectList();
       if (this.state.currentProjectId === msg.projectId) {
         this.closeProject();
       }
-    } else if (msg.type === 'project-changed') {
+    } else if (msg.type === "project-changed") {
       void this.refreshProjectList();
       if (this.state.currentProjectId === msg.projectId) {
         void this.reloadCurrentProject();
@@ -148,7 +193,7 @@ export class ProjectStore {
     } catch (err) {
       this.setState({
         loading: false,
-        error: { kind: 'fatal', message: describeError(err) },
+        error: { kind: "fatal", message: describeError(err) },
       });
     }
   }
@@ -173,12 +218,10 @@ export class ProjectStore {
       updatedAt: now,
     };
     const event: ProjectEvent = {
-      id: createStableId(),
-      seq: 0,
-      instanceId: this.instanceId,
+      ...this.nextEventBase(now),
       baseSeq: 0,
-      wallClock: now,
-      type: 'project-created',
+      vclock: incrementClock({}, this.instanceId),
+      type: "project-created",
       meta: { ...meta },
     };
 
@@ -199,9 +242,12 @@ export class ProjectStore {
         this.setState({
           processing: false,
           warning:
-            '本地存储空间不足，媒体文件未持久化。当前可继续审阅，但关闭页面后需要重新选择媒体文件。',
+            "本地存储空间不足，媒体文件未持久化。当前可继续审阅，但关闭页面后需要重新选择媒体文件。",
         });
-        this.broadcast({ type: 'project-created', fromInstance: this.instanceId });
+        this.broadcast({
+          type: "project-created",
+          fromInstance: this.instanceId,
+        });
         await this.openProject(id);
         return id;
       }
@@ -210,7 +256,7 @@ export class ProjectStore {
 
     await this.refreshProjectList();
     this.setState({ processing: false });
-    this.broadcast({ type: 'project-created', fromInstance: this.instanceId });
+    this.broadcast({ type: "project-created", fromInstance: this.instanceId });
     await this.openProject(id);
     return id;
   }
@@ -236,7 +282,10 @@ export class ProjectStore {
       this.setState({
         loading: false,
         error: {
-          kind: err instanceof StorageError && err.name === 'NotFoundStorageError' ? 'not-found' : 'fatal',
+          kind:
+            err instanceof StorageError && err.name === "NotFoundStorageError"
+              ? "not-found"
+              : "fatal",
           message: describeError(err),
         },
       });
@@ -247,6 +296,7 @@ export class ProjectStore {
     this.knownSeq = loaded.events.reduce((m, e) => Math.max(m, e.seq), 0);
     const reduced = reduceEvents(loaded.events);
     const conflicts = detectConflicts(loaded.events);
+    this.currentClock = reduced.clock;
 
     const meta = reduced.meta ?? loaded.meta;
 
@@ -301,12 +351,16 @@ export class ProjectStore {
       this.closeProject();
     }
     await this.refreshProjectList();
-    this.broadcast({ type: 'project-deleted', projectId, fromInstance: this.instanceId });
+    this.broadcast({
+      type: "project-deleted",
+      projectId,
+      fromInstance: this.instanceId,
+    });
   }
 
   /** 媒体失效后重新链接本地文件 */
   async relinkMedia(file: File): Promise<void> {
-    if (!this.state.currentProjectId) throw new Error('没有打开的项目');
+    if (!this.state.currentProjectId) throw new Error("没有打开的项目");
     this.setState({ processing: true, warning: null });
     try {
       await this.adapter.putMedia(this.state.currentProjectId, file);
@@ -323,17 +377,22 @@ export class ProjectStore {
           mediaPersisted: true,
           mediaName: file.name,
         };
-        this.setState({ project: { ...this.state.project, meta: updatedMeta } });
+        this.setState({
+          project: { ...this.state.project, meta: updatedMeta },
+        });
       }
       this.broadcast({
-        type: 'project-changed',
+        type: "project-changed",
         projectId: this.state.currentProjectId,
         fromInstance: this.instanceId,
       });
     } catch (err) {
       this.setState({
         processing: false,
-        error: { kind: isQuotaExceeded(err) ? 'quota' : 'fatal', message: describeError(err) },
+        error: {
+          kind: isQuotaExceeded(err) ? "quota" : "fatal",
+          message: describeError(err),
+        },
       });
     }
   }
@@ -342,12 +401,8 @@ export class ProjectStore {
     if (!this.state.currentProjectId || !this.state.project) return;
     if (this.state.project.meta.durationUs === durationUs) return;
     const event: ProjectEvent = {
-      id: createStableId(),
-      seq: 0,
-      instanceId: this.instanceId,
-      baseSeq: this.knownSeq,
-      wallClock: Date.now(),
-      type: 'project-meta-updated',
+      ...this.nextEventBase(Date.now()),
+      type: "project-meta-updated",
       changes: { durationUs: toUs(durationUs) },
     };
     await this.appendAndApply(event);
@@ -364,7 +419,10 @@ export class ProjectStore {
 
   private playbackTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingPlaybackUs: Microseconds | null = null;
-  private playbackFlush: { promise: Promise<void>; resolve: () => void } | null = null;
+  private playbackFlush: {
+    promise: Promise<void>;
+    resolve: () => void;
+  } | null = null;
 
   private schedulePlaybackPersist(positionUs: Microseconds): Promise<void> {
     this.pendingPlaybackUs = positionUs;
@@ -394,12 +452,8 @@ export class ProjectStore {
       return;
     }
     const event: ProjectEvent = {
-      id: createStableId(),
-      seq: 0,
-      instanceId: this.instanceId,
-      baseSeq: this.knownSeq,
-      wallClock: Date.now(),
-      type: 'playback-moved',
+      ...this.nextEventBase(Date.now()),
+      type: "playback-moved",
       positionUs: pos,
     };
     try {
@@ -421,7 +475,7 @@ export class ProjectStore {
 
   async addAnnotation(input: NewAnnotationInput): Promise<string> {
     if (!this.state.currentProjectId || !this.state.project) {
-      throw new Error('没有打开的项目');
+      throw new Error("没有打开的项目");
     }
     validateRange(input.startUs, input.endUs);
     const now = Date.now();
@@ -429,20 +483,16 @@ export class ProjectStore {
       id: createStableId(),
       startUs: toUs(input.startUs),
       endUs: toUs(input.endUs),
-      author: input.author.trim() || '匿名',
-      status: 'open',
+      author: input.author.trim() || "匿名",
+      status: "open",
       tags: [...new Set(input.tags.map((t) => t.trim()).filter(Boolean))],
       note: input.note,
       createdAt: now,
       updatedAt: now,
     };
     const event: ProjectEvent = {
-      id: createStableId(),
-      seq: 0,
-      instanceId: this.instanceId,
-      baseSeq: this.knownSeq,
-      wallClock: now,
-      type: 'annotation-created',
+      ...this.nextEventBase(now),
+      type: "annotation-created",
       annotation,
     };
     await this.appendAndApply(event);
@@ -452,7 +502,10 @@ export class ProjectStore {
   async updateAnnotation(
     id: string,
     changes: Partial<
-      Pick<Annotation, 'startUs' | 'endUs' | 'author' | 'status' | 'tags' | 'note'>
+      Pick<
+        Annotation,
+        "startUs" | "endUs" | "author" | "status" | "tags" | "note"
+      >
     >,
   ): Promise<void> {
     if (!this.state.project) return;
@@ -468,34 +521,31 @@ export class ProjectStore {
     validateRange(newStart, newEnd);
 
     if (normalized.tags) {
-      normalized.tags = [...new Set(normalized.tags.map((t) => t.trim()).filter(Boolean))];
+      normalized.tags = [
+        ...new Set(normalized.tags.map((t) => t.trim()).filter(Boolean)),
+      ];
     }
 
     const event: ProjectEvent = {
-      id: createStableId(),
-      seq: 0,
-      instanceId: this.instanceId,
-      baseSeq: this.knownSeq,
-      wallClock: Date.now(),
-      type: 'annotation-updated',
+      ...this.nextEventBase(Date.now()),
+      type: "annotation-updated",
       annotationId: id,
       changes: normalized,
     };
     await this.appendAndApply(event);
   }
 
-  async setAnnotationStatus(id: string, status: AnnotationStatus): Promise<void> {
+  async setAnnotationStatus(
+    id: string,
+    status: AnnotationStatus,
+  ): Promise<void> {
     await this.updateAnnotation(id, { status });
   }
 
   async deleteAnnotation(id: string): Promise<void> {
     const event: ProjectEvent = {
-      id: createStableId(),
-      seq: 0,
-      instanceId: this.instanceId,
-      baseSeq: this.knownSeq,
-      wallClock: Date.now(),
-      type: 'annotation-deleted',
+      ...this.nextEventBase(Date.now()),
+      type: "annotation-deleted",
       annotationId: id,
     };
     await this.appendAndApply(event);
@@ -504,20 +554,21 @@ export class ProjectStore {
   /**
    * 解决冲突：保留 keptEventId 对应的版本，丢弃其余并发事件。
    */
-  async resolveConflict(annotationId: string, keptEventId: string): Promise<void> {
-    const conflict = this.state.conflicts.find((c) => c.annotationId === annotationId);
+  async resolveConflict(
+    annotationId: string,
+    keptEventId: string,
+  ): Promise<void> {
+    const conflict = this.state.conflicts.find(
+      (c) => c.annotationId === annotationId,
+    );
     if (!conflict) return;
     const droppedEventIds = conflict.events
       .filter((e) => e.id !== keptEventId)
       .map((e) => e.id);
 
     const event: ProjectEvent = {
-      id: createStableId(),
-      seq: 0,
-      instanceId: this.instanceId,
-      baseSeq: this.knownSeq,
-      wallClock: Date.now(),
-      type: 'conflict-resolved',
+      ...this.nextEventBase(Date.now()),
+      type: "conflict-resolved",
       annotationId,
       keptEventId,
       droppedEventIds,
@@ -529,21 +580,32 @@ export class ProjectStore {
     event: ProjectEvent,
     options: { skipBroadcast?: boolean } = {},
   ): Promise<void> {
-    if (!this.state.currentProjectId) throw new Error('没有打开的项目');
+    if (!this.state.currentProjectId) throw new Error("没有打开的项目");
     const projectId = this.state.currentProjectId;
     try {
       const assignedSeq = await this.adapter.appendEvent(projectId, event);
       this.knownSeq = assignedSeq;
+      if (event.vclock) {
+        this.currentClock = mergeClocks(this.currentClock, event.vclock);
+      }
       await this.reloadCurrentProject();
       await this.refreshProjectList();
       if (!options.skipBroadcast) {
-        this.broadcast({ type: 'project-changed', projectId, fromInstance: this.instanceId });
+        this.broadcast({
+          type: "project-changed",
+          projectId,
+          fromInstance: this.instanceId,
+        });
       }
     } catch (err) {
       if (isQuotaExceeded(err)) {
-        this.setState({ error: { kind: 'quota', message: describeError(err) } });
+        this.setState({
+          error: { kind: "quota", message: describeError(err) },
+        });
       } else {
-        this.setState({ error: { kind: 'fatal', message: describeError(err) } });
+        this.setState({
+          error: { kind: "fatal", message: describeError(err) },
+        });
       }
       throw err;
     }
@@ -559,6 +621,392 @@ export class ProjectStore {
   _shutdownChannel(): void {
     this.channel?.close();
     this.channel = null;
+  }
+
+  // ===================== 导出审阅包 =====================
+
+  /**
+   * 导出当前项目为审阅包（不含媒体本体）。
+   * @param onProgress 计算媒体指纹的进度回调（0..1，受限于 arrayBuffer 读取，可能直接跳到 1）
+   */
+  async exportCurrentPackage(onProgress?: (ratio: number) => void): Promise<ReviewPackage> {
+    if (!this.state.currentProjectId || !this.state.project) {
+      throw new Error("没有打开的项目，无法导出");
+    }
+    const projectId = this.state.currentProjectId;
+    const loaded = await this.adapter.loadProject(projectId);
+    if (!loaded.media) {
+      throw new Error("媒体文件未持久化，无法计算指纹；请先重新链接媒体文件后再导出。");
+    }
+    onProgress?.(0.2);
+    const mediaFingerprint = await computeMediaFingerprint(loaded.media, {
+      name: this.state.project.meta.mediaName,
+      type: loaded.media.type,
+    });
+    onProgress?.(0.9);
+    const pkg = await buildPackage({
+      packageId: createStableId(),
+      source: {
+        instanceId: this.instanceId,
+        appVersion: APP_VERSION,
+        projectName: this.state.project.meta.name,
+      },
+      project: this.state.project.meta,
+      mediaFingerprint,
+      events: loaded.events,
+    });
+    onProgress?.(1);
+    return pkg;
+  }
+
+  /** 导出并触发浏览器下载 */
+  async downloadCurrentPackage(onProgress?: (ratio: number) => void): Promise<void> {
+    const pkg = await this.exportCurrentPackage(onProgress);
+    const fileName = safePackageFileName(pkg.project.name);
+    downloadJson(pkg, fileName);
+  }
+
+  // ===================== 导入审阅包 =====================
+
+  /**
+   * 解析并校验审阅包文件，返回摘要但不写入任何数据。
+   * 校验失败会抛出 PackageValidationError。
+   */
+  async inspectPackageFile(file: File): Promise<{ summary: PackageSummary; pkg: ReviewPackage }> {
+    const text = await file.text();
+    return parseAndVerifyPackage(text);
+  }
+
+  private emptyImportSession(
+    pkg: ReviewPackage,
+    summary: PackageSummary,
+    isNewProject: boolean,
+    fingerprintMatch: FingerprintMatch,
+  ): ImportSession {
+    return {
+      status: "verifying",
+      packageId: pkg.packageId,
+      source: summary.source,
+      projectName: summary.project.name,
+      projectId: summary.project.id,
+      totalEvents: summary.eventCount,
+      appliedEvents: 0,
+      fingerprint: summary.mediaFingerprint,
+      fingerprintMatch,
+      conflicts: [],
+      error: null,
+      isNewProject,
+    };
+  }
+
+  /**
+   * 开始导入审阅包。
+   * 流程：校验 -> 幂等检查 -> 确定目标项目 -> 指纹匹配 -> 批量写入 -> 冲突检测。
+   * 包损坏时在写入前抛出，不留下任何数据。
+   */
+  async startImport(pkg: ReviewPackage, summary: PackageSummary): Promise<void> {
+    this.importAbort = false;
+    this.importPkg = pkg;
+
+    // 幂等：该包已完整导入过
+    const existing = await this.adapter.getImport(pkg.packageId);
+    if (existing?.status === "complete") {
+      const session: ImportSession = {
+        status: "done",
+        packageId: pkg.packageId,
+        source: summary.source,
+        projectName: summary.project.name,
+        projectId: existing.projectId,
+        totalEvents: summary.eventCount,
+        appliedEvents: existing.totalEvents,
+        fingerprint: summary.mediaFingerprint,
+        fingerprintMatch: "match",
+        conflicts: [],
+        error: null,
+        isNewProject: false,
+      };
+      this.setState({ importSession: session });
+      await this.refreshProjectList();
+      return;
+    }
+
+    // 确定目标项目是否已存在
+    const projectExists = this.state.projectList.some((p) => p.id === pkg.project.id);
+    const session = this.emptyImportSession(pkg, summary, !projectExists, "no-local-media");
+    this.setState({ importSession: session });
+
+    // 指纹匹配：若目标项目已有媒体则比对
+    let fingerprintMatch: FingerprintMatch = "no-local-media";
+    if (projectExists) {
+      try {
+        const loaded = await this.adapter.loadProject(pkg.project.id);
+        if (loaded.media) {
+          const localFp = await computeMediaFingerprint(loaded.media, {
+            name: pkg.project.mediaName,
+            type: loaded.media.type,
+          });
+          fingerprintMatch = fingerprintMatches(localFp, pkg.mediaFingerprint)
+            ? "match"
+            : "mismatch";
+        } else {
+          fingerprintMatch = "missing-media";
+        }
+      } catch {
+        fingerprintMatch = "missing-media";
+      }
+    }
+    session.fingerprintMatch = fingerprintMatch;
+    session.status = "awaiting-media";
+    this.setState({ importSession: { ...session } });
+  }
+
+  /** 用户已查看来源并确认开始合并（可在提供匹配媒体后调用） */
+  async confirmImport(): Promise<void> {
+    const pkg = this.importPkg;
+    const session = this.state.importSession;
+    if (!pkg || !session) return;
+    if (session.status !== "awaiting-media" && session.status !== "paused") return;
+
+    this.importAbort = false;
+    session.status = "importing";
+    session.error = null;
+    this.setState({ importSession: { ...session } });
+
+    try {
+      const projectId = pkg.project.id;
+      const isNew = session.isNewProject;
+
+      // 新目标项目：先建立项目记录（无媒体），再导入事件
+      if (isNew) {
+        const meta: ProjectMeta = {
+          ...pkg.project,
+          mediaPersisted: false,
+          updatedAt: Date.now(),
+        };
+        const createEvent = pkg.events.find((e) => e.type === "project-created");
+        if (createEvent) {
+          await this.adapter.createProject(meta, createEvent, null);
+        } else {
+          // 包内没有创建事件则合成一条
+          const synthetic: ProjectEvent = {
+            id: createStableId(),
+            seq: 0,
+            instanceId: this.instanceId,
+            baseSeq: 0,
+            wallClock: Date.now(),
+            vclock: incrementClock({}, this.instanceId),
+            type: "project-created",
+            meta,
+          };
+          await this.adapter.createProject(meta, synthetic, null);
+        }
+      }
+
+      await this.runImportBatches(pkg, projectId);
+
+      if (this.importAbort) {
+        // 用户暂停：保留进度记录，等待 resume
+        await this.persistImportRecord(pkg, projectId, session.appliedEvents, "paused");
+        session.status = "paused";
+        this.setState({ importSession: { ...session } });
+        return;
+      }
+
+      // 导入完成：检测冲突
+      const loaded = await this.adapter.loadProject(projectId);
+      const conflicts = detectConflicts(loaded.events);
+      await this.persistImportRecord(
+        pkg,
+        projectId,
+        session.totalEvents,
+        conflicts.length > 0 ? "paused" : "complete",
+      );
+
+      this.knownSeq = loaded.events.reduce((m, e) => Math.max(m, e.seq), 0);
+      this.currentClock = reduceEvents(loaded.events).clock;
+      await this.refreshProjectList();
+
+      if (conflicts.length > 0) {
+        session.status = "conflicts";
+        session.conflicts = conflicts;
+        session.appliedEvents = session.totalEvents;
+        // 同步到全局冲突状态，使 resolveConflict 可直接工作
+        this.setState({ importSession: { ...session }, conflicts });
+      } else {
+        session.status = "done";
+        session.appliedEvents = session.totalEvents;
+        session.conflicts = [];
+        this.setState({ importSession: { ...session }, conflicts: [] });
+        // 若导入的正是当前打开的项目，刷新其状态
+        if (this.state.currentProjectId === projectId) {
+          this.applyLoadedProject(loaded);
+        }
+        this.broadcast({
+          type: "project-changed",
+          projectId,
+          fromInstance: this.instanceId,
+        });
+      }
+    } catch (err) {
+      const isQuota = isQuotaExceeded(err);
+      session.status = "paused";
+      session.error = isQuota
+        ? "本地存储空间不足，已暂停。请清理空间后点击「继续」。已写入的事件不会丢失。"
+        : describeError(err);
+      this.setState({ importSession: { ...session } });
+      if (this.importPkg) {
+        await this.persistImportRecord(
+          this.importPkg,
+          this.importPkg.project.id,
+          session.appliedEvents,
+          "paused",
+        ).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * 分批写入包内新事件，支持暂停。每批原子写入，失败则整批回滚。
+   * 通过事件 ID 去重，保证幂等。
+   */
+  private async runImportBatches(pkg: ReviewPackage, projectId: string): Promise<void> {
+    const session = this.state.importSession;
+    if (!session) return;
+
+    const existingIds = await this.adapter.existingEventIds(projectId);
+    const newEvents = pkg.events.filter((e) => !existingIds.has(e.id));
+
+    // 幂等：所有事件都已存在
+    if (newEvents.length === 0) {
+      session.appliedEvents = pkg.events.length;
+      this.setState({ importSession: { ...session } });
+      return;
+    }
+
+    // 跳过之前批次已应用的（断点续传）：按已存在 ID 再过滤一次
+    const alreadyApplied = await this.adapter.existingEventIds(projectId);
+    const pending = newEvents.filter((e) => !alreadyApplied.has(e.id));
+
+    let applied = pkg.events.length - pending.length;
+    session.appliedEvents = applied;
+    session.totalEvents = pkg.events.length;
+
+    for (let i = 0; i < pending.length; i += IMPORT_BATCH_SIZE) {
+      if (this.importAbort) return;
+      const batch = pending.slice(i, i + IMPORT_BATCH_SIZE);
+      // 导入的事件保留其原始 vclock；seq 由适配器重新分配
+      const eventsToAppend: ProjectEvent[] = batch.map((e) => ({
+        ...e,
+        seq: 0,
+      }));
+      await this.adapter.appendEvents(projectId, eventsToAppend);
+      applied += batch.length;
+      session.appliedEvents = applied;
+      this.setState({ importSession: { ...session } });
+      // 让出事件循环，使 UI 可响应暂停操作
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    session.appliedEvents = pkg.events.length;
+  }
+
+  private async persistImportRecord(
+    pkg: ReviewPackage,
+    projectId: string,
+    appliedEvents: number,
+    status: ImportRecord["status"],
+  ): Promise<void> {
+    const record: ImportRecord = {
+      packageId: pkg.packageId,
+      projectId,
+      status,
+      totalEvents: pkg.events.length,
+      appliedEvents,
+      source: pkg.source,
+      projectName: pkg.project.name,
+      mediaFingerprint: pkg.mediaFingerprint,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    await this.adapter.putImport(record);
+  }
+
+  pauseImport(): void {
+    if (this.state.importSession?.status === "importing") {
+      this.importAbort = true;
+    }
+  }
+
+  async resumeImport(): Promise<void> {
+    const session = this.state.importSession;
+    if (!session || !this.importPkg) return;
+    if (session.status !== "paused") return;
+    await this.confirmImport();
+  }
+
+  /** 用户在导入期间提供了本地媒体文件，校验指纹后链接到目标项目 */
+  async provideImportMedia(file: File): Promise<"match" | "mismatch"> {
+    const session = this.state.importSession;
+    if (!session || !session.fingerprint) return "mismatch";
+    const fp = await computeMediaFingerprint(file, { name: file.name, type: file.type });
+    if (!fingerprintMatches(fp, session.fingerprint)) {
+      session.fingerprintMatch = "mismatch";
+      this.setState({ importSession: { ...session } });
+      return "mismatch";
+    }
+    // 项目可能已创建（暂停后续传时），也可能尚未创建
+    const projectExists = this.state.projectList.some((p) => p.id === session.projectId);
+    if (projectExists) {
+      await this.adapter.putMedia(session.projectId!, file);
+    }
+    session.fingerprintMatch = "match";
+    this.setState({ importSession: { ...session } });
+    await this.refreshProjectList();
+    return "match";
+  }
+
+  /** 冲突解决完成后，标记导入完成 */
+  async finishImportAfterConflicts(): Promise<void> {
+    const session = this.state.importSession;
+    if (!session) return;
+    if (this.importPkg) {
+      await this.adapter.putImport({
+        packageId: this.importPkg.packageId,
+        projectId: session.projectId!,
+        status: "complete",
+        totalEvents: session.totalEvents,
+        appliedEvents: session.totalEvents,
+        source: session.source!,
+        projectName: session.projectName,
+        mediaFingerprint: session.fingerprint!,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+    }
+    this.importPkg = null;
+    this.importAbort = false;
+    this.setState({ importSession: null });
+    if (session.projectId) {
+      await this.openProject(session.projectId);
+    }
+  }
+
+  cancelImport(): void {
+    this.importAbort = true;
+    this.importPkg = null;
+    if (this.state.importSession) {
+      const pkgId = this.state.importSession.packageId;
+      void this.adapter.deleteImport(pkgId).catch(() => {});
+    }
+    this.setState({ importSession: null });
+  }
+
+  /** 打开刚导入完成的项目 */
+  async openImportedProject(): Promise<void> {
+    const session = this.state.importSession;
+    if (!session?.projectId) return;
+    this.importPkg = null;
+    this.setState({ importSession: null });
+    await this.openProject(session.projectId);
   }
 
   async dispose(): Promise<void> {

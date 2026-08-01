@@ -1,4 +1,6 @@
-import type { Annotation, ProjectEvent, ProjectMeta } from '../types';
+import type { Annotation, ProjectEvent, ProjectMeta } from "../types";
+import { mergeClocks, type VectorClock } from "../lib/vclock";
+import { synthesizeClocks } from "./conflict";
 
 export interface ReducedState {
   meta: ProjectMeta | null;
@@ -8,6 +10,8 @@ export interface ReducedState {
   playbackPositionUs: string;
   /** 已处理（已被解决冲突丢弃）的事件 ID 集合 */
   droppedEventIds: Set<string>;
+  /** 所有事件合并后的向量时钟，用于新事件继承因果 */
+  clock: VectorClock;
 }
 
 export function createEmptyState(): ReducedState {
@@ -15,9 +19,57 @@ export function createEmptyState(): ReducedState {
     meta: null,
     annotations: new Map(),
     tombstoned: new Set(),
-    playbackPositionUs: '0',
+    playbackPositionUs: "0",
     droppedEventIds: new Set(),
+    clock: {},
   };
+}
+
+function applyEvent(state: ReducedState, event: ProjectEvent): void {
+  switch (event.type) {
+    case "project-created":
+      state.meta = structuredClone(event.meta);
+      break;
+    case "annotation-created":
+      state.annotations.set(
+        event.annotation.id,
+        structuredClone(event.annotation),
+      );
+      state.tombstoned.delete(event.annotation.id);
+      break;
+    case "annotation-updated": {
+      const existing = state.annotations.get(event.annotationId);
+      if (!existing) break;
+      state.annotations.set(event.annotationId, {
+        ...existing,
+        ...event.changes,
+        tags: event.changes.tags ? [...event.changes.tags] : existing.tags,
+        updatedAt: event.wallClock,
+      });
+      break;
+    }
+    case "annotation-deleted":
+      state.annotations.delete(event.annotationId);
+      state.tombstoned.add(event.annotationId);
+      break;
+    case "playback-moved":
+      state.playbackPositionUs = event.positionUs;
+      break;
+    case "project-meta-updated":
+      if (state.meta) {
+        state.meta = {
+          ...state.meta,
+          ...event.changes,
+          updatedAt: event.wallClock,
+        };
+      }
+      break;
+    case "conflict-resolved":
+      for (const droppedId of event.droppedEventIds) {
+        state.droppedEventIds.add(droppedId);
+      }
+      break;
+  }
 }
 
 /**
@@ -25,114 +77,31 @@ export function createEmptyState(): ReducedState {
  *
  * 事件按 seq 顺序处理；被 conflict-resolved 事件标记为丢弃的事件
  * 不再参与状态构建，从而保证冲突解决结果持久生效。
+ * 向量时钟在第一遍收集丢弃集合时也同步合并，第二遍重放时继续合并，
+ * 使最终 clock 包含所有未丢弃事件的因果。
  */
-export function reduceEvents(events: ProjectEvent[]): ReducedState {
-  const state = createEmptyState();
+export function reduceEvents(rawEvents: ProjectEvent[]): ReducedState {
+  // 先合成 vclock 并按 seq 排序
+  const events = synthesizeClocks(rawEvents).sort((a, b) => a.seq - b.seq);
 
+  // 第一遍：收集丢弃集合
+  const dropped = new Set<string>();
   for (const event of events) {
-    if (state.droppedEventIds.has(event.id)) continue;
-
-    switch (event.type) {
-      case 'project-created':
-        state.meta = structuredClone(event.meta);
-        break;
-
-      case 'annotation-created':
-        state.annotations.set(event.annotation.id, structuredClone(event.annotation));
-        state.tombstoned.delete(event.annotation.id);
-        break;
-
-      case 'annotation-updated': {
-        const existing = state.annotations.get(event.annotationId);
-        if (!existing) break;
-        const updated: Annotation = {
-          ...existing,
-          ...event.changes,
-          tags: event.changes.tags ? [...event.changes.tags] : existing.tags,
-          updatedAt: event.wallClock,
-        };
-        state.annotations.set(event.annotationId, updated);
-        break;
-      }
-
-      case 'annotation-deleted':
-        state.annotations.delete(event.annotationId);
-        state.tombstoned.add(event.annotationId);
-        break;
-
-      case 'playback-moved':
-        state.playbackPositionUs = event.positionUs;
-        break;
-
-      case 'project-meta-updated':
-        if (state.meta) {
-          state.meta = { ...state.meta, ...event.changes, updatedAt: event.wallClock };
-        }
-        break;
-
-      case 'conflict-resolved':
-        for (const droppedId of event.droppedEventIds) {
-          state.droppedEventIds.add(droppedId);
-          // 即时从当前状态移除丢弃事件产生的影响：重建到此处之前的状态
-          // 为简化，直接在循环末尾整体重算。
-        }
-        break;
+    if (event.type === "conflict-resolved") {
+      for (const id of event.droppedEventIds) dropped.add(id);
     }
   }
 
-  // 若存在冲突解决事件，需要在丢弃集合生效后重新完整重放一次，
-  // 以确保被丢弃事件的中间影响被彻底清除。
-  if (state.droppedEventIds.size > 0) {
-    return reduceEventsWithDrops(events, state.droppedEventIds);
-  }
-
-  return state;
-}
-
-function reduceEventsWithDrops(
-  events: ProjectEvent[],
-  droppedEventIds: Set<string>,
-): ReducedState {
   const state = createEmptyState();
-  state.droppedEventIds = new Set(droppedEventIds);
+  state.droppedEventIds = dropped;
 
   for (const event of events) {
-    if (droppedEventIds.has(event.id)) continue;
-    switch (event.type) {
-      case 'project-created':
-        state.meta = structuredClone(event.meta);
-        break;
-      case 'annotation-created':
-        state.annotations.set(event.annotation.id, structuredClone(event.annotation));
-        state.tombstoned.delete(event.annotation.id);
-        break;
-      case 'annotation-updated': {
-        const existing = state.annotations.get(event.annotationId);
-        if (!existing) break;
-        state.annotations.set(event.annotationId, {
-          ...existing,
-          ...event.changes,
-          tags: event.changes.tags ? [...event.changes.tags] : existing.tags,
-          updatedAt: event.wallClock,
-        });
-        break;
-      }
-      case 'annotation-deleted':
-        state.annotations.delete(event.annotationId);
-        state.tombstoned.add(event.annotationId);
-        break;
-      case 'playback-moved':
-        state.playbackPositionUs = event.positionUs;
-        break;
-      case 'project-meta-updated':
-        if (state.meta) {
-          state.meta = { ...state.meta, ...event.changes, updatedAt: event.wallClock };
-        }
-        break;
-      case 'conflict-resolved':
-        // drops 已在最外层集合中
-        break;
+    if (dropped.has(event.id)) continue;
+    applyEvent(state, event);
+    if (event.vclock) {
+      state.clock = mergeClocks(state.clock, event.vclock);
     }
   }
+
   return state;
 }

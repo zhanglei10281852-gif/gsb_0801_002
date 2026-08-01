@@ -1,5 +1,6 @@
-import type { Annotation, ProjectEvent } from '../types';
-import { createEmptyState, reduceEvents } from './reducer';
+import type { Annotation, ProjectEvent } from "../types";
+import { clocksConcurrent, mergeClocks, type VectorClock } from "../lib/vclock";
+import { createEmptyState } from "./reducer";
 
 export interface ConflictVariant {
   eventId: string;
@@ -20,10 +21,10 @@ export interface Conflict {
 
 function touchedAnnotationId(event: ProjectEvent): string | null {
   switch (event.type) {
-    case 'annotation-created':
+    case "annotation-created":
       return event.annotation.id;
-    case 'annotation-updated':
-    case 'annotation-deleted':
+    case "annotation-updated":
+    case "annotation-deleted":
       return event.annotationId;
     default:
       return null;
@@ -32,28 +33,70 @@ function touchedAnnotationId(event: ProjectEvent): string | null {
 
 function eventSummary(event: ProjectEvent): string {
   switch (event.type) {
-    case 'annotation-created':
+    case "annotation-created":
       return `创建批注（作者：${event.annotation.author}）`;
-    case 'annotation-updated': {
+    case "annotation-updated": {
       const fields = Object.keys(event.changes);
-      return `修改字段：${fields.join('、')}`;
+      return `修改字段：${fields.join("、")}`;
     }
-    case 'annotation-deleted':
-      return '删除批注';
+    case "annotation-deleted":
+      return "删除批注";
     default:
       return event.type;
   }
 }
 
 /**
- * 两个事件是否并发（无 happened-before 关系）。
+ * 为缺失 vclock 的旧事件合成向量时钟。
  *
- * 事件 A 在 B 之前发生，当且仅当 B.baseSeq >= A.seq
- * （B 在产生时已经观察到 A 或更晚的事件）。
- * 不同实例间若互相都未观察到对方，则判定为并发。
+ * 旧事件通过 baseSeq 表达因果：事件产生时已观察到 seq <= baseSeq 的所有事件。
+ * 按 seq 顺序处理，事件的时钟 = 「seq <= baseSeq 所有事件时钟的合并」再对自身实例 +1。
+ * 已携带 vclock 的事件（导入包产生或新版本生成）直接采用。
  */
+export function synthesizeClocks(events: ProjectEvent[]): ProjectEvent[] {
+  const sorted = [...events].sort((a, b) => a.seq - b.seq);
+  const result: ProjectEvent[] = new Array(sorted.length);
+  // prefixMerged[i] = 合并 sorted[0..i] 的时钟（即处理完第 i 条后的全局时钟）
+  const prefixMerged: VectorClock[] = [];
+  let running: VectorClock = {};
+
+  for (let i = 0; i < sorted.length; i++) {
+    const e = sorted[i];
+    let clock: VectorClock;
+    if (e.vclock && Object.keys(e.vclock).length > 0) {
+      clock = { ...e.vclock };
+    } else {
+      // baseSeq 指向已观察到的最后一条事件（1-based），对应索引 baseSeq-1
+      const baseIdx = e.baseSeq - 1;
+      const baseClock = baseIdx >= 0 ? (prefixMerged[baseIdx] ?? {}) : {};
+      clock = {
+        ...baseClock,
+        [e.instanceId]: (baseClock[e.instanceId] ?? 0) + 1,
+      };
+    }
+    result[i] = { ...e, vclock: clock };
+    running = mergeClocks(running, clock);
+    prefixMerged[i] = running;
+  }
+
+  return result;
+}
+
+/** 两个事件是否并发（无 happened-before 关系），基于向量时钟 */
 export function areConcurrent(a: ProjectEvent, b: ProjectEvent): boolean {
-  if (a.instanceId === b.instanceId) return false;
+  if (a.instanceId === b.instanceId) {
+    // 同一实例内按 seq 定序
+    return false;
+  }
+  // 若事件携带向量时钟，使用向量时钟判定（支持跨机器合并）
+  if (
+    a.vclock &&
+    b.vclock &&
+    Object.keys(a.vclock).length + Object.keys(b.vclock).length > 0
+  ) {
+    return clocksConcurrent(a.vclock, b.vclock);
+  }
+  // 回退：基于 baseSeq 的同库并发判定（用于未携带 vclock 的原始事件）
   const aBeforeB = b.baseSeq >= a.seq;
   const bBeforeA = a.baseSeq >= b.seq;
   return !aBeforeB && !bBeforeA;
@@ -86,10 +129,12 @@ class UnionFind {
  *
  * 已经被 conflict-resolved 事件丢弃的事件不会再产生冲突。
  */
-export function detectConflicts(events: ProjectEvent[]): Conflict[] {
+export function detectConflicts(rawEvents: ProjectEvent[]): Conflict[] {
+  const events = synthesizeClocks(rawEvents);
+
   const dropped = new Set<string>();
   for (const e of events) {
-    if (e.type === 'conflict-resolved') {
+    if (e.type === "conflict-resolved") {
       for (const id of e.droppedEventIds) dropped.add(id);
     }
   }
@@ -134,11 +179,20 @@ export function detectConflicts(events: ProjectEvent[]): Conflict[] {
 
     for (const group of groups.values()) {
       if (group.length < 2) continue;
-      const groupEvents = group.map((g) => g.event).sort((a, b) => a.seq - b.seq);
+      const groupEvents = group
+        .map((g) => g.event)
+        .sort((a, b) => a.seq - b.seq);
 
       const variants: ConflictVariant[] = groupEvents.map((candidate) => {
-        const losers = groupEvents.filter((e) => e.id !== candidate.id).map((e) => e.id);
-        const resulting = computeResultingAnnotation(events, losers, dropped, annoId);
+        const losers = groupEvents
+          .filter((e) => e.id !== candidate.id)
+          .map((e) => e.id);
+        const resulting = computeResultingAnnotation(
+          events,
+          losers,
+          dropped,
+          annoId,
+        );
         return {
           eventId: candidate.id,
           instanceId: candidate.instanceId,
@@ -176,25 +230,27 @@ function computeResultingAnnotation(
   for (const event of events) {
     if (drop.has(event.id)) continue;
     switch (event.type) {
-      case 'annotation-created':
+      case "annotation-created":
         if (event.annotation.id === annoId) {
           state.annotations.set(annoId, structuredClone(event.annotation));
         }
         break;
-      case 'annotation-updated':
+      case "annotation-updated":
         if (event.annotationId === annoId) {
           const existing = state.annotations.get(annoId);
           if (existing) {
             state.annotations.set(annoId, {
               ...existing,
               ...event.changes,
-              tags: event.changes.tags ? [...event.changes.tags] : existing.tags,
+              tags: event.changes.tags
+                ? [...event.changes.tags]
+                : existing.tags,
               updatedAt: event.wallClock,
             });
           }
         }
         break;
-      case 'annotation-deleted':
+      case "annotation-deleted":
         if (event.annotationId === annoId) state.annotations.delete(annoId);
         break;
       default:
@@ -202,10 +258,4 @@ function computeResultingAnnotation(
     }
   }
   return state.annotations.get(annoId) ?? null;
-}
-
-/** 供 store 在没有冲突时直接重放使用 */
-export function replayAnnotations(events: ProjectEvent[]): Annotation[] {
-  const state = reduceEvents(events);
-  return Array.from(state.annotations.values()).sort((a, b) => a.startUs.localeCompare(b.startUs));
 }

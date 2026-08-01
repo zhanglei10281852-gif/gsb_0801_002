@@ -1,6 +1,8 @@
 import type { Operation } from '../core/oplog';
 import {
   StorageError,
+  type ImportLedger,
+  type OpRecord,
   type ProjectSummary,
   type StorageAdapter,
   type StoredMediaBlob,
@@ -25,10 +27,15 @@ export interface FaultPlan {
   appendErrorCode?: StorageError['code'];
   /** Fail putMediaBlob with this code. */
   mediaErrorCode?: StorageError['code'];
+  /** Fail the Nth appendOpsBatch call (1-based) — models a crash mid-import. */
+  failBatchOnCall?: number;
+  /** Error code for injected batch failures. */
+  batchErrorCode?: StorageError['code'];
 }
 
 export class FaultyStorageAdapter implements StorageAdapter {
   private appendCalls = 0;
+  private batchCalls = 0;
   public plan: FaultPlan = {};
 
   constructor(private readonly inner: StorageAdapter) {}
@@ -37,6 +44,7 @@ export class FaultyStorageAdapter implements StorageAdapter {
   clearFaults(): void {
     this.plan = {};
     this.appendCalls = 0;
+    this.batchCalls = 0;
   }
 
   init(): Promise<void> {
@@ -63,6 +71,31 @@ export class FaultyStorageAdapter implements StorageAdapter {
 
   readLog(projectId: string): Promise<Operation[]> {
     return this.inner.readLog(projectId);
+  }
+
+  async appendOpsBatch(records: OpRecord[], ledger: ImportLedger): Promise<number> {
+    this.batchCalls += 1;
+    if (this.plan.failBatchOnCall === this.batchCalls) {
+      // Simulate an aborted transaction: nothing is committed, so the ledger
+      // stays where it was and the importer can safely resume.
+      throw new StorageError(
+        this.plan.batchErrorCode ?? 'quota-exceeded',
+        `Injected batch failure on call #${this.batchCalls}`,
+      );
+    }
+    return this.inner.appendOpsBatch(records, ledger);
+  }
+
+  getImportLedger(checksum: string): Promise<ImportLedger | null> {
+    return this.inner.getImportLedger(checksum);
+  }
+
+  clearImportLedger(checksum: string): Promise<void> {
+    return this.inner.clearImportLedger(checksum);
+  }
+
+  existingOpIds(projectId: string, opIds: string[]): Promise<Set<string>> {
+    return this.inner.existingOpIds(projectId, opIds);
   }
 
   async putMediaBlob(record: StoredMediaBlob): Promise<void> {

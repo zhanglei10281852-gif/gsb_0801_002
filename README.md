@@ -37,6 +37,9 @@ npm run dev     # 启动开发服务器（http://localhost:5173）
   运算使用 `BigInt`，字符串 ↔ 值的往返完全无损，绝不受 float64 抖动影响。
 - **界面层从不直接读写 IndexedDB。** 所有持久化都经过统一的 `StorageAdapter` 适配器
   （见下），便于替换实现与注入故障。
+- **审阅包（交接）不含媒体本体。** 导出的 `*.mrvpkg.json` 只带元数据、媒体指纹和操作日志；
+  媒体字节始终留在本机。因此交接过程也不涉及任何网络传输——包如何送达（U 盘、局域网拷贝等）
+  由用户自行决定。
 
 ---
 
@@ -75,6 +78,33 @@ Operation**，通过一次原子的 IndexedDB 事务落盘。
 （`seq → ts → origin → opId`），保证任意合并顺序下两个窗口 reduce 出**逐字节一致**的状态。
 （测试：`tests/conflict.test.ts`）
 
+### 4. 离线机器间交接：可导出 / 可校验 / 可重复导入的审阅包
+
+两支外勤小组在**完全离线**的机器间交接同一个审阅项目，靠一个自描述的 JSON 审阅包
+（`*.mrvpkg.json`）。设计要点：
+
+- **携带什么：** 项目元数据、**媒体指纹**（media fingerprint：文件名/大小/时长/内容哈希）、
+  以及**完整操作日志**。**不含媒体本体**——接收方在本机重新选择同一文件，系统用指纹校验
+  是否一致，包因此保持很小。
+- **可校验：** 包末尾是对其余内容（规范化 JSON）计算的 **FNV-1a 校验和**。接收方在应用
+  任何内容**之前**先重算校验和，**损坏或被截断的包会被直接拒绝**，绝不半应用。
+  （FNV-1a 用 `BigInt` 实现，与微秒时间基准同样的确定性纪律；这是防意外损坏而非对抗攻击者，
+  故用快速非加密哈希，且不引入任何远程/原生依赖。）
+- **合并 = 回放 ops：** 导入就是把包里的 op 追加进目标项目日志。因此**整数微秒时间基准、
+  稳定批注标识、baseRev 冲突规则全部自动沿用**——两支小组改了同一条批注时，落败方**照常
+  surface 成 Conflict**，不静默覆盖、不 LWW。
+- **幂等：** op 以全局唯一 `opId` 去重，**同一个包再次导入不会产生任何重复记录**。
+- **可暂停后继续 / 崩溃安全：** 大项目分块导入，每块提交时在**同一个事务**里推进一个持久的
+  **导入账本（ImportLedger，按包校验和为键）**。因此暂停、存储写满中止、或崩溃都不会留下
+  半成品——重开/继续时从账本游标接着做，并跳过已提交的 op。
+  （测试：`tests/package.test.ts`）
+- **看得到来源与进度：** 导入对话框先展示包的**来源**（导出方、导出时间、op 数、媒体指纹）
+  供用户确认，再显示**导入进度条 + 暂停/继续**，最后把需要**人工处理的冲突**交给统一的冲突面板。
+
+审阅包与导入器**同样不直接读写 IndexedDB**，全部经由统一的存储适配器
+（新增 `appendOpsBatch` / `getImportLedger` / `clearImportLedger` / `existingOpIds`，均为
+单事务原子操作）。
+
 ---
 
 ## 存储适配器（可替换 / 可注入故障）
@@ -82,13 +112,15 @@ Operation**，通过一次原子的 IndexedDB 事务落盘。
 ```
 src/storage/
   StorageAdapter.ts        # 接口契约（UI 只依赖它）
-  IndexedDbAdapter.ts      # 生产实现：IndexedDB，appendOp 单事务原子提交
+  IndexedDbAdapter.ts      # 生产实现：IndexedDB，appendOp / appendOpsBatch 单事务原子提交
   MemoryAdapter.ts         # 内存实现：测试与降级用
-  FaultyStorageAdapter.ts  # 故障注入包装：模拟配额超限 / 崩溃写入
+  FaultyStorageAdapter.ts  # 故障注入包装：模拟配额超限 / 崩溃写入 / 导入中途失败
   index.ts                 # createDefaultAdapter()：优先 IndexedDB，不可用则降级内存
 ```
 
 - `appendOp` 保证原子：要么完整提交一条 op，要么抛 `StorageError`，日志保持不变。
+- `appendOpsBatch` 保证原子：一批 op **加上**导入账本游标在同一事务内一起提交或一起回滚，
+  这是导入可暂停/可续传/崩溃安全的基石。
 - `StorageError.code` 区分可恢复情形：`quota-exceeded`（存储不足）、`unavailable`
   （不支持）、`not-found`、`corrupt`。UI 据此呈现对应状态。
 
@@ -105,6 +137,8 @@ src/storage/
 | 空项目 | 尚未创建/打开项目，或项目内无批注 |
 | 存储不足 | 写入命中配额（`quota-exceeded`），已提交内容不丢失 |
 | 媒体失效 | 找不到原始媒体字节，或文件大小/修改时间已变化；批注与状态仍保留 |
+| 包校验失败 | 导入的审阅包损坏/被截断/版本不符，直接拒绝，不产生任何本地改动 |
+| 导入进行中/暂停 | 展示来源与进度条，可暂停后继续；中断不留半成品 |
 
 ---
 
@@ -133,6 +167,8 @@ tests/micros.test.ts          # 时间精度：十进制字符串整数微秒的
 tests/crash-recovery.test.ts  # 崩溃恢复：重开无"半条批注"、故障写入不留幽灵记录、id 不复用
 tests/conflict.test.ts        # 双窗口冲突：不静默覆盖 / 不 LWW、冲突可解决且持久、
                               #           不同批注并发不误报、合并顺序无关的确定性
+tests/package.test.ts         # 审阅包交接：round-trip + 校验和、损坏/截断被拒绝、幂等重导入、
+                              #           暂停/继续、导入中途失败不留半成品、跨机合并保时基/ID/冲突
 ```
 
 运行 `npm test`（或 `npm run test:coverage` 查看覆盖率）。
@@ -151,14 +187,30 @@ src/
     reducer.ts    # 纯回放：op 日志 → 项目状态 + 冲突（冲突检测引擎）
     session.ts    # 编排层：分配 seq、原子落盘、再回放、跨窗口通知（UI 唯一写入 API）
     channel.ts    # BroadcastChannel 跨窗口通道（含 Null 降级）
-  storage/        # 存储适配器层（见上）
+    hash.ts       # 规范化 JSON + FNV-1a 校验和 / 媒体指纹（BigInt，确定性）
+    reviewPackage.ts # 审阅包格式：build / serialize / parse+verify（校验和）
+    importer.ts   # 审阅包导入器：分块、可续传（导入账本）、幂等、进度、合并冲突
+  storage/        # 存储适配器层（见上；含 appendOpsBatch + 导入账本 API）
   stores/
-    reviewStore.ts# Pinia：UI 与 core 的唯一桥梁，驱动生命周期状态
+    reviewStore.ts# Pinia：UI 与 core 的唯一桥梁，驱动生命周期状态与导入/导出
   components/
     Timeline.vue          # 时间线区间与播放头
     AnnotationEditor.vue  # 批注新建/编辑对话框
     ConflictPanel.vue     # 冲突呈现与处理
+    PackagePanel.vue      # 审阅包导入：来源/进度/暂停继续/校验失败提示
     StateView.vue         # 首次加载/处理中/空/存储不足/媒体失效占位
-  App.vue         # 应用外壳：播放器 + 时间线 + 筛选 + 批注列表 + 项目选择
+  App.vue         # 应用外壳：播放器 + 时间线 + 筛选 + 批注列表 + 项目选择 + 导入导出
   main.ts
 ```
+
+---
+
+## 交接工作流（两支小组）
+
+1. **A 组**打开项目 → 顶栏「导出审阅包」→ 得到 `xxx.mrvpkg.json`（不含媒体）。
+2. 用任意离线方式（U 盘 / 局域网拷贝）把包和**同一个媒体源文件**交给 B 组。
+3. **B 组**在项目列表点「导入审阅包」→ 选择该文件 → 弹窗展示**来源与内容**并校验完整性
+   → 确认后开始导入（大包可**暂停/继续**）。
+4. 导入完成后打开项目：B 组在本机**重新选择同一媒体文件**（指纹校验一致性），继续审阅。
+5. 双方都改过则冲突进入**冲突面板**由人工处理；把更新后的包再交回对方即可继续收敛，
+   **重复导入同一个包不会重复累加**。

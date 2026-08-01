@@ -1,0 +1,158 @@
+<script setup lang="ts">
+import type { ReviewPackage } from '../core/reviewPackage';
+import type { ImportProgress } from '../core/importer';
+
+/**
+ * Package handoff dialog. Shows, in order:
+ *   1. a verification error if the picked file is corrupt/unsupported;
+ *   2. the staged package's PROVENANCE (who exported it, when, op count, media
+ *      fingerprint) so the user can see where it came from before applying;
+ *   3. live IMPORT PROGRESS with pause/resume for large packages.
+ * All persistence is driven by the store; this component only renders + emits.
+ */
+defineProps<{
+  pending: ReviewPackage | null;
+  progress: ImportProgress | null;
+  error: string | null;
+}>();
+
+const emit = defineEmits<{
+  (e: 'confirm'): void;
+  (e: 'pause'): void;
+  (e: 'resume'): void;
+  (e: 'dismiss'): void;
+}>();
+
+function when(ts: number): string {
+  return new Date(ts).toLocaleString();
+}
+
+function pct(p: ImportProgress): number {
+  if (p.total <= 0) return 100;
+  return Math.round((p.applied / p.total) * 100);
+}
+</script>
+
+<template>
+  <div class="modal-backdrop" @click.self="emit('dismiss')">
+    <div class="modal">
+      <h3 style="margin: 0">审阅包导入</h3>
+
+      <!-- Verification failure -->
+      <div v-if="error" class="banner error">
+        <span>⚠️ {{ error }}</span>
+      </div>
+
+      <!-- Live / finished progress -->
+      <template v-if="progress">
+        <div class="field">
+          <label>来源</label>
+          <div>{{ progress.source }}</div>
+        </div>
+        <div class="field">
+          <label>
+            进度：{{ progress.applied }} / {{ progress.total }} 条操作（{{ pct(progress) }}%）
+            <span v-if="progress.status === 'running'">· 导入中</span>
+            <span v-else-if="progress.status === 'paused'">· 已暂停</span>
+            <span v-else-if="progress.status === 'complete'">· 完成</span>
+            <span v-else-if="progress.status === 'error'">· 中断</span>
+          </label>
+          <div class="progress-track">
+            <div class="progress-fill" :style="{ width: pct(progress) + '%' }" />
+          </div>
+        </div>
+        <div v-if="progress.message" class="banner warn">
+          <span>{{ progress.message }}</span>
+        </div>
+        <div class="row-gap" style="justify-content: flex-end">
+          <button
+            v-if="progress.status === 'running'"
+            class="ghost"
+            @click="emit('pause')"
+          >
+            暂停
+          </button>
+          <button
+            v-if="progress.status === 'paused' || progress.status === 'error'"
+            class="primary"
+            @click="emit('resume')"
+          >
+            继续导入
+          </button>
+          <button
+            v-if="progress.status === 'complete'"
+            class="primary"
+            @click="emit('dismiss')"
+          >
+            完成
+          </button>
+        </div>
+      </template>
+
+      <!-- Staged package awaiting confirmation -->
+      <template v-else-if="pending">
+        <div class="field">
+          <label>项目</label>
+          <div>{{ pending.project.name }}</div>
+          <div class="mono" style="color: var(--text-dim); font-size: 12px">
+            {{ pending.project.id }}
+          </div>
+        </div>
+        <div class="field">
+          <label>来源（导出方）</label>
+          <div>
+            {{ pending.provenance.exportedBy }}
+            <span class="mono" style="color: var(--text-dim); font-size: 12px">
+              （{{ pending.provenance.exportedByOrigin }}）
+            </span>
+          </div>
+          <div style="color: var(--text-dim); font-size: 12px">
+            导出于 {{ when(pending.provenance.exportedAt) }}
+          </div>
+        </div>
+        <div class="field">
+          <label>内容</label>
+          <div>{{ pending.opCount }} 条操作记录</div>
+        </div>
+        <div class="field">
+          <label>媒体指纹（不含媒体本体）</label>
+          <div v-if="pending.media">
+            {{ pending.media.name }} · {{ (pending.media.size / 1024 / 1024).toFixed(1) }} MB
+            <div class="mono" style="color: var(--text-dim); font-size: 12px">
+              hash: {{ pending.media.contentHash ?? '（导出时不可用）' }}
+            </div>
+            <div style="color: var(--warn); font-size: 12px">
+              导入后需在本机重新选择同一媒体文件；系统会用指纹校验是否一致。
+            </div>
+          </div>
+          <div v-else style="color: var(--text-dim)">（此项目未绑定媒体）</div>
+        </div>
+        <div class="banner" style="background: rgba(76, 141, 255, 0.1); border: 1px solid var(--accent)">
+          <span>
+            校验通过 · 校验和 <span class="mono">{{ pending.checksum }}</span>。
+            重复导入同一个包不会产生重复记录。
+          </span>
+        </div>
+        <div class="row-gap" style="justify-content: flex-end">
+          <button class="ghost" @click="emit('dismiss')">取消</button>
+          <button class="primary" @click="emit('confirm')">开始导入</button>
+        </div>
+      </template>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.progress-track {
+  height: 10px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+</style>

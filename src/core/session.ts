@@ -81,6 +81,11 @@ export class ProjectSession {
     return this.state;
   }
 
+  /** The raw ordered op log — used to build an export package. */
+  getOps(): Operation[] {
+    return [...this.ops];
+  }
+
   get project(): Project | null {
     return this.state.project;
   }

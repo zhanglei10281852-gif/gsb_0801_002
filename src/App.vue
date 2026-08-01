@@ -6,6 +6,7 @@ import Timeline from './components/Timeline.vue';
 import StateView from './components/StateView.vue';
 import AnnotationEditor from './components/AnnotationEditor.vue';
 import ConflictPanel from './components/ConflictPanel.vue';
+import PackagePanel from './components/PackagePanel.vue';
 import {
   ANNOTATION_STATUSES,
   type Annotation,
@@ -32,6 +33,9 @@ const {
   mediaUrl,
   author,
   visibleAnnotations,
+  importProgress,
+  pendingPackage,
+  packageError,
 } = storeToRefs(store);
 
 const mediaEl = ref<HTMLMediaElement | null>(null);
@@ -180,6 +184,22 @@ function saveAuthor(): void {
   store.setAuthor(authorDraft.value);
 }
 
+function onPickPackage(ev: Event): void {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  if (file) {
+    showPackagePanel.value = true;
+    store.loadPackageFile(file);
+  }
+  input.value = '';
+}
+
+function closePackagePanel(): void {
+  showPackagePanel.value = false;
+  store.dismissImport();
+}
+
+const showPackagePanel = ref(false);
 const isVideo = computed(() => project.value?.media?.kind !== 'audio');
 const showWorkspace = computed(
   () => project.value !== null && phase.value !== 'loading',
@@ -197,6 +217,9 @@ const showWorkspace = computed(
         <label style="color: var(--text-dim); font-size: 12px">审阅人</label>
         <input v-model="authorDraft" @blur="saveAuthor" @keyup.enter="saveAuthor" />
       </div>
+      <button v-if="project" class="ghost" @click="store.exportPackage()">
+        导出审阅包
+      </button>
       <button v-if="project" class="ghost" @click="store.closeProject()">← 项目列表</button>
     </header>
 
@@ -220,6 +243,10 @@ const showWorkspace = computed(
       <div class="toolbar" style="margin-bottom: 16px">
         <h2 style="margin: 0">审阅项目</h2>
         <span class="spacer" />
+        <label class="ghost" style="padding: 6px 12px; border-radius: 8px; cursor: pointer; border: 1px solid var(--border)">
+          导入审阅包
+          <input type="file" accept=".json,.mrvpkg,application/json" style="display: none" @change="onPickPackage" />
+        </label>
         <button class="primary" @click="showNewProject = true">+ 新建项目</button>
       </div>
       <StateView v-if="projects.length === 0 && phase !== 'processing'" kind="empty" />
@@ -401,6 +428,18 @@ const showWorkspace = computed(
       :existing="editorExisting"
       @submit="onEditorSubmit"
       @cancel="showEditor = false"
+    />
+
+    <!-- Package import/export dialog -->
+    <PackagePanel
+      v-if="showPackagePanel"
+      :pending="pendingPackage"
+      :progress="importProgress"
+      :error="packageError"
+      @confirm="store.confirmImport()"
+      @pause="store.pauseImport()"
+      @resume="store.resumeImport()"
+      @dismiss="closePackagePanel()"
     />
   </div>
 </template>

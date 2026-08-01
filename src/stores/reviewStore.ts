@@ -14,6 +14,16 @@ import {
 } from '../storage';
 import { newId } from '../core/ids';
 import { BroadcastChannelBus } from '../core/channel';
+import { fingerprintBlob } from '../core/hash';
+import {
+  buildPackage,
+  parseAndVerify,
+  serializePackage,
+  type MediaFingerprint,
+  type PackageProvenance,
+  type ReviewPackage,
+} from '../core/reviewPackage';
+import { PackageImporter, type ImportProgress } from '../core/importer';
 
 /**
  * UI-facing store.
@@ -66,9 +76,20 @@ export const useStore = defineStore('review', () => {
   const statusFilter = ref<Set<AnnotationStatus>>(new Set());
   const activeAnnotationId = ref<string | null>(null);
 
+  // --- Package handoff state ---
+  /** Live progress of an in-flight import (null when none). */
+  const importProgress = ref<ImportProgress | null>(null);
+  /** Verified package awaiting the user's confirmation to import. */
+  const pendingPackage = ref<ReviewPackage | null>(null);
+  /** Human-readable verification message when a package fails to load. */
+  const packageError = ref<string | null>(null);
+  /** True while a package is being exported/serialized. */
+  const exporting = ref(false);
+
   // Non-reactive infrastructure kept in shallowRefs to avoid deep proxying.
   const adapter = shallowRef<StorageAdapter | null>(null);
   const session = shallowRef<ProjectSession | null>(null);
+  const importer = shallowRef<PackageImporter | null>(null);
   const bus = shallowRef<BroadcastChannelBus | null>(null);
   // The live object URL for the currently loaded media blob (revoked on swap).
   const mediaUrl = ref<string | null>(null);
@@ -331,6 +352,157 @@ export const useStore = defineStore('review', () => {
     }
   }
 
+  // --- Package handoff (export / import) -------------------------------------
+
+  /**
+   * Build a review package for the OPEN project and trigger a local download.
+   * The package carries metadata + media fingerprint + the full op log, but
+   * NOT the media bytes. It is checksummed so the receiver can verify it.
+   */
+  async function exportPackage(): Promise<void> {
+    if (!session.value || !adapter.value || !project.value) return;
+    exporting.value = true;
+    try {
+      const proj = project.value;
+      let media: MediaFingerprint | null = null;
+      if (proj.media) {
+        // Fingerprint the local bytes if we still have them, so the receiver
+        // can confirm they re-attached the same source file.
+        const rec = await adapter.value.getMediaBlob(proj.id, proj.media.id);
+        let contentHash: string | null = null;
+        if (rec) {
+          contentHash = (await fingerprintBlob(rec.blob)).hash;
+        }
+        media = {
+          mediaId: proj.media.id,
+          name: proj.media.name,
+          mime: proj.media.mime,
+          size: proj.media.size,
+          kind: proj.media.kind,
+          contentHash,
+          durationMicros: proj.media.durationMicros,
+        };
+      }
+      const provenance: PackageProvenance = {
+        exportedBy: author.value,
+        exportedByOrigin: origin,
+        exportedAt: Date.now(),
+        tool: 'Local Media Review Station',
+      };
+      const pkg = buildPackage({
+        project: { id: proj.id, name: proj.name, createdAt: proj.createdAt },
+        media,
+        ops: session.value.getOps(),
+        provenance,
+      });
+      const blob = new Blob([serializePackage(pkg)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const safeName = proj.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_').slice(0, 40);
+      a.href = url;
+      a.download = `${safeName || 'review'}.mrvpkg.json`;
+      a.click();
+      // Give the browser a tick to start the download before revoking.
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      exporting.value = false;
+    }
+  }
+
+  /**
+   * Read + verify a package file WITHOUT applying it. On success the package is
+   * staged in `pendingPackage` and the UI shows its provenance so the user can
+   * confirm the import. Corrupt / unsupported packages are rejected up front.
+   */
+  async function loadPackageFile(file: File): Promise<void> {
+    packageError.value = null;
+    pendingPackage.value = null;
+    try {
+      const text = await file.text();
+      const { pkg, verification } = parseAndVerify(text);
+      if (!pkg) {
+        packageError.value = verification.message ?? '包校验失败';
+        return;
+      }
+      pendingPackage.value = pkg;
+    } catch (err) {
+      packageError.value = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  /**
+   * Apply the staged package. If a local project with the same id exists we
+   * merge into it (resumable, idempotent); otherwise we create a fresh project
+   * shell and merge. Returns nothing; progress + conflicts flow through refs.
+   */
+  async function confirmImport(): Promise<void> {
+    const pkg = pendingPackage.value;
+    if (!pkg || !adapter.value || !bus.value) return;
+    phase.value = 'processing';
+    try {
+      // Merge into the same project id the package names, so re-importing an
+      // updated package from the other crew converges instead of forking.
+      const targetId = pkg.project.id;
+      importer.value = new PackageImporter(
+        pkg,
+        targetId,
+        adapter.value,
+        (p) => {
+          importProgress.value = p;
+        },
+      );
+      const result = await importer.value.run();
+      await refreshProjectList();
+      pendingPackage.value = null;
+
+      if (result.status === 'complete' || result.status === 'paused') {
+        // Open the merged project so the user sees results + any conflicts.
+        await openProject(targetId);
+        if (result.status === 'paused') {
+          errorMessage.value = '导入已暂停，可稍后继续。';
+        }
+      } else if (result.status === 'error') {
+        errorMessage.value = `导入中断：${result.message ?? '未知错误'}（可稍后继续，已提交部分不会丢失）`;
+        phase.value = project.value ? 'ready' : 'empty';
+      }
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  /** Pause a running import after the current chunk commits durably. */
+  function pauseImport(): void {
+    importer.value?.pause();
+  }
+
+  /** Resume a paused/interrupted import from its durable ledger cursor. */
+  async function resumeImport(): Promise<void> {
+    if (!importer.value) return;
+    phase.value = 'processing';
+    try {
+      const result = await importer.value.run();
+      await refreshProjectList();
+      if (result.status === 'complete') {
+        await openProject(importer.value.getProgress().targetProjectId);
+      } else if (result.status === 'error') {
+        errorMessage.value = `导入中断：${result.message ?? '未知错误'}`;
+        phase.value = project.value ? 'ready' : 'empty';
+      }
+    } catch (err) {
+      handleError(err);
+    }
+  }
+
+  /** Dismiss the staged package / import banners. */
+  function dismissImport(): void {
+    pendingPackage.value = null;
+    packageError.value = null;
+    importProgress.value = null;
+    importer.value = null;
+  }
+
   function handleError(err: unknown): void {
     if (err instanceof StorageError) {
       if (err.code === 'quota-exceeded') {
@@ -366,6 +538,10 @@ export const useStore = defineStore('review', () => {
     mediaUrl,
     author,
     origin,
+    importProgress,
+    pendingPackage,
+    packageError,
+    exporting,
     // getters
     visibleAnnotations,
     // actions
@@ -387,5 +563,11 @@ export const useStore = defineStore('review', () => {
     clearStatusFilter,
     setActive,
     dismissError,
+    exportPackage,
+    loadPackageFile,
+    confirmImport,
+    pauseImport,
+    resumeImport,
+    dismissImport,
   };
 });

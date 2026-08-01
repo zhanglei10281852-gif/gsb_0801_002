@@ -24,6 +24,35 @@ export interface ProjectSummary {
   updatedAt: number;
 }
 
+/**
+ * Durable record of an in-flight package import, so a large import can be
+ * paused (or interrupted by a crash) and resumed later without re-applying ops
+ * already committed. The ledger is keyed by the package checksum, which makes
+ * re-importing the same package idempotent: we recognise it and continue from
+ * where we left off instead of starting over.
+ */
+export interface ImportLedger {
+  /** Package checksum — stable id for this import job. */
+  checksum: string;
+  targetProjectId: string;
+  /** Total ops in the package. */
+  total: number;
+  /** How many ops have been durably committed so far. */
+  applied: number;
+  /** Provenance/source label for the UI. */
+  source: string;
+  createdAt: number;
+  updatedAt: number;
+  status: 'in-progress' | 'complete';
+}
+
+/** A single op to append during import, carried with the project it targets. */
+export interface OpRecord {
+  projectId: string;
+  op: Operation;
+}
+
+
 /** Opaque blob envelope for the user's local media (never uploaded). */
 export interface StoredMediaBlob {
   projectId: string;
@@ -70,6 +99,29 @@ export interface StorageAdapter {
 
   /** Read the full, ordered op log for a project. */
   readLog(projectId: string): Promise<Operation[]>;
+
+  /**
+   * Atomically append a BATCH of ops in one transaction, and advance an import
+   * ledger by the same amount — all-or-nothing. This is the primitive that
+   * makes package import resumable and crash-safe: a chunk of ops plus the
+   * ledger cursor either fully commit together or not at all, so an interrupted
+   * import never leaves the log and the progress counter out of sync, and never
+   * leaves a half-written op. Ops already present (by opId) are skipped, which
+   * makes re-importing the same package idempotent.
+   *
+   * Returns the number of ops newly committed (excludes idempotent skips).
+   */
+  appendOpsBatch(records: OpRecord[], ledger: ImportLedger): Promise<number>;
+
+  /** Read an import ledger by package checksum, or null if none exists. */
+  getImportLedger(checksum: string): Promise<ImportLedger | null>;
+
+  /** Remove a finished/abandoned import ledger. */
+  clearImportLedger(checksum: string): Promise<void>;
+
+  /** Which opIds (from the given set) are already present for a project. */
+  existingOpIds(projectId: string, opIds: string[]): Promise<Set<string>>;
+
 
   /** Store the local media bytes for a project (local only, never uploaded). */
   putMediaBlob(record: StoredMediaBlob): Promise<void>;

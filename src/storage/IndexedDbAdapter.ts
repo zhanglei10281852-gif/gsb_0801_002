@@ -2,6 +2,8 @@ import type { Operation } from '../core/oplog';
 import { compareOps } from '../core/oplog';
 import {
   StorageError,
+  type ImportLedger,
+  type OpRecord,
   type ProjectSummary,
   type StorageAdapter,
   type StoredMediaBlob,
@@ -28,10 +30,11 @@ import {
  */
 
 const DB_NAME = 'media-review-station';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 const STORE_PROJECTS = 'projects';
 const STORE_OPS = 'ops';
 const STORE_MEDIA = 'media';
+const STORE_IMPORTS = 'imports';
 
 function promisify<T>(req: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -74,6 +77,9 @@ export class IndexedDbAdapter implements StorageAdapter {
         }
         if (!db.objectStoreNames.contains(STORE_MEDIA)) {
           db.createObjectStore(STORE_MEDIA, { keyPath: ['projectId', 'mediaId'] });
+        }
+        if (!db.objectStoreNames.contains(STORE_IMPORTS)) {
+          db.createObjectStore(STORE_IMPORTS, { keyPath: 'checksum' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -150,6 +156,104 @@ export class IndexedDbAdapter implements StorageAdapter {
     return rows
       .map(({ projectId: _pid, ...op }) => op as Operation)
       .sort(compareOps);
+  }
+
+  async appendOpsBatch(records: OpRecord[], ledger: ImportLedger): Promise<number> {
+    const db = this.require();
+    return new Promise<number>((resolve, reject) => {
+      let tx: IDBTransaction;
+      try {
+        tx = db.transaction([STORE_OPS, STORE_PROJECTS, STORE_IMPORTS], 'readwrite');
+      } catch (err) {
+        reject(mapError(err));
+        return;
+      }
+      let newlyCommitted = 0;
+      tx.oncomplete = () => resolve(newlyCommitted);
+      tx.onabort = () => reject(mapError(tx.error));
+      tx.onerror = () => reject(mapError(tx.error));
+
+      const opsStore = tx.objectStore(STORE_OPS);
+      const projStore = tx.objectStore(STORE_PROJECTS);
+
+      // Append each op only if not already present (idempotent re-import). All
+      // writes + the ledger cursor advance live in ONE transaction, so a crash
+      // or quota abort rolls the whole chunk back together.
+      for (const { projectId, op } of records) {
+        const getReq = opsStore.get(op.opId);
+        getReq.onsuccess = () => {
+          if (getReq.result === undefined) {
+            opsStore.put({ ...op, projectId });
+            newlyCommitted += 1;
+            // Keep the project summary consistent within the same tx.
+            if (op.kind === 'project.create') {
+              projStore.put({
+                id: projectId,
+                name: op.projectName,
+                createdAt: op.ts,
+                updatedAt: op.ts,
+              });
+            } else {
+              const p = projStore.get(projectId);
+              p.onsuccess = () => {
+                const existing = p.result as
+                  | { id: string; name: string; createdAt: number; updatedAt: number }
+                  | undefined;
+                if (existing) {
+                  existing.updatedAt = Math.max(existing.updatedAt, op.ts);
+                  projStore.put(existing);
+                }
+              };
+            }
+          }
+        };
+      }
+
+      // Persist the advanced ledger in the same transaction.
+      tx.objectStore(STORE_IMPORTS).put({ ...ledger, updatedAt: Date.now() });
+    });
+  }
+
+  async getImportLedger(checksum: string): Promise<ImportLedger | null> {
+    const db = this.require();
+    const tx = db.transaction(STORE_IMPORTS, 'readonly');
+    const rec = await promisify(
+      tx.objectStore(STORE_IMPORTS).get(checksum) as IDBRequest<ImportLedger>,
+    );
+    return rec ?? null;
+  }
+
+  async clearImportLedger(checksum: string): Promise<void> {
+    const db = this.require();
+    return new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_IMPORTS, 'readwrite');
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(mapError(tx.error));
+      tx.onerror = () => reject(mapError(tx.error));
+      tx.objectStore(STORE_IMPORTS).delete(checksum);
+    });
+  }
+
+  async existingOpIds(projectId: string, opIds: string[]): Promise<Set<string>> {
+    const db = this.require();
+    const tx = db.transaction(STORE_OPS, 'readonly');
+    const store = tx.objectStore(STORE_OPS);
+    const present = new Set<string>();
+    await Promise.all(
+      opIds.map(
+        (id) =>
+          new Promise<void>((resolve) => {
+            const req = store.get(id);
+            req.onsuccess = () => {
+              const row = req.result as (Operation & { projectId: string }) | undefined;
+              if (row && row.projectId === projectId) present.add(id);
+              resolve();
+            };
+            req.onerror = () => resolve();
+          }),
+      ),
+    );
+    return present;
   }
 
   async putMediaBlob(record: StoredMediaBlob): Promise<void> {

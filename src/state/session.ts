@@ -17,6 +17,7 @@ import type {
 } from '../lib/types';
 import { PersistError } from '../lib/types';
 import type { StorageAdapter } from '../storage/adapter';
+import type { ReviewPackage } from '../transfer/package';
 import { TabSync } from '../sync/tabSync';
 
 export type SessionStatus =
@@ -199,6 +200,11 @@ export class ReviewSession {
   }
 
   // ---------- 审批 ----------
+
+  async deriveSanitizedPackage(approvalId: string): Promise<ReviewPackage> {
+    const { buildSanitizedPackage } = await import('../transfer/sanitize');
+    return buildSanitizedPackage(approvalId, this.adapter);
+  }
 
   async createApproval(input: { label: string; approver: string; note: string }): Promise<void> {
     try {

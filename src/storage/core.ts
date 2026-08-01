@@ -118,12 +118,15 @@ export class StorageCore implements StorageAdapter {
   // ---------- 标识分配 ----------
 
   allocateAnnotationId(projectId: string): Promise<string> {
-    return this.backend.transact([STORES.meta], 'readwrite', async (tx) => {
+    return this.backend.transact([STORES.meta, STORES.projects], 'readwrite', async (tx) => {
       const meta = await this.mustMeta(tx, projectId);
       const n = meta.nextAnnotationSeq;
       meta.nextAnnotationSeq = n + 1;
       await tx.put(STORES.meta, projectId, meta);
-      return `ann_${n.toString(36)}_${randomToken(4)}`;
+      // 脱敏派生项目带盐：外部机器产生的 id 与内部永不冲突。
+      const project = await tx.get<Project>(STORES.projects, projectId);
+      const suffix = project?.externalSalt ?? randomToken(4);
+      return `ann_${n.toString(36)}_${suffix}`;
     });
   }
 
@@ -486,6 +489,31 @@ export class StorageCore implements StorageAdapter {
           .sort((a, b) => a.seq - b.seq);
         const mediaBlob = (await tx.get<Blob>(STORES.media, projectId)) ?? null;
         return { project, ops, machineId, mediaBlob };
+      },
+    );
+  }
+
+  /**
+   * 脱敏派生所需的持久化数据：指定审批快照 + 冻结点之前的完整 op 历史。
+   * 脱敏处理在 transfer 层完成，本方法只做读取。
+   */
+  async exportApprovalData(approvalId: string): Promise<{
+    project: Project;
+    approval: Approval;
+    ops: Op[];
+  }> {
+    return this.backend.transact(
+      [STORES.projects, STORES.ops, STORES.approvals],
+      'readonly',
+      async (tx) => {
+        const approval = await tx.get<Approval>(STORES.approvals, approvalId);
+        if (!approval) throw new PersistError('unknown', `approval not found: ${approvalId}`);
+        const project = await tx.get<Project>(STORES.projects, approval.projectId);
+        if (!project) throw new PersistError('unknown', `project not found: ${approval.projectId}`);
+        const ops = (await this.opsOfProject(tx, approval.projectId))
+          .filter((o) => o.state === 'applied' && o.seq <= approval.headSeq)
+          .sort((a, b) => a.seq - b.seq);
+        return { project, approval, ops };
       },
     );
   }

@@ -2,10 +2,17 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { diffAnnotations, summarizeDiff, type DiffSummary } from '../lib/diff';
+import { canonicalStringify, sha256HexOfText } from '../lib/hash';
 import type { ImportRecord } from '../lib/types';
 import type { ImportLineage, StorageAdapter } from '../storage/adapter';
 import { PackageImporter, type ImportProgress } from '../transfer/importer';
 import type { ReviewPackage } from '../transfer/package';
+
+interface Provenance {
+  ok: boolean;
+  label?: string;
+  reason?: string;
+}
 
 interface Props {
   adapter: StorageAdapter;
@@ -26,6 +33,7 @@ export function ImportDialog({ adapter, file, onClose, onOpenProject }: Props) {
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [resumeRecord, setResumeRecord] = useState<ImportRecord | null>(null);
   const [lineage, setLineage] = useState<ImportLineage | null>(null);
+  const [provenance, setProvenance] = useState<Provenance | null>(null);
   const [approvalDiff, setApprovalDiff] = useState<{ label: string; summary: DiffSummary } | null>(
     null,
   );
@@ -44,6 +52,10 @@ export function ImportDialog({ adapter, file, onClose, onOpenProject }: Props) {
         ]);
         setResumeRecord(existing);
         setLineage(lin);
+        // 脱敏反馈包：验证其来源审批快照是否属于本机项目且内容未被掉包
+        if (parsed.sanitized) {
+          setProvenance(await verifyProvenance(adapter, parsed, lin.hasProject));
+        }
         setStage('ready');
       } catch (err) {
         setMessage(err instanceof Error ? err.message : String(err));
@@ -149,6 +161,13 @@ export function ImportDialog({ adapter, file, onClose, onOpenProject }: Props) {
                   : '包内没有本机缺失的修改，导入为空操作（幂等）。'}
               </p>
             )}
+            {pkg.sanitized && provenance && (
+              <p className={provenance.ok ? 'muted' : 'error-text'}>
+                {provenance.ok
+                  ? `脱敏反馈包：来源已验证，确系审批快照「${provenance.label}」的派生物，反馈将接回原项目谱系，已批准快照保持不变。`
+                  : `脱敏包来源验证失败：${provenance.reason}。请确认无误后再导入。`}
+              </p>
+            )}
           </div>
         )}
 
@@ -232,4 +251,28 @@ export function ImportDialog({ adapter, file, onClose, onOpenProject }: Props) {
       </div>
     </div>
   );
+}
+
+/** 验证脱敏反馈包：来源审批在本机存在且快照内容哈希一致。 */
+async function verifyProvenance(
+  adapter: StorageAdapter,
+  pkg: ReviewPackage,
+  hasProject: boolean,
+): Promise<Provenance> {
+  const origin = pkg.sanitized!;
+  if (!hasProject) {
+    return { ok: false, reason: '本机没有对应项目，无法核对来源审批快照' };
+  }
+  try {
+    const snap = await adapter.loadProject(pkg.project.id);
+    const approval = snap.approvals.find((a) => a.id === origin.approvalId);
+    if (!approval) return { ok: false, reason: '本机找不到来源审批快照' };
+    const hash = await sha256HexOfText(canonicalStringify(approval.annotations));
+    if (hash !== origin.snapshotHash) {
+      return { ok: false, reason: '快照哈希不匹配，包内容可能并非源自本机审批' };
+    }
+    return { ok: true, label: approval.label };
+  } catch (err) {
+    return { ok: false, reason: err instanceof Error ? err.message : String(err) };
+  }
 }

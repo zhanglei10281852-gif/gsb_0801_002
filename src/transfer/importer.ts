@@ -120,7 +120,7 @@ export class PackageImporter {
   }
 }
 
-/** 导出：聚合持久化数据 → 计算媒体指纹 → 封包。 */
+/** 导出：聚合持久化数据 → 计算媒体指纹 → 封包（脱敏派生项目自动携带来源块）。 */
 export async function exportProjectPackage(projectId: string, adapter: StorageAdapter) {
   const data = await adapter.exportProjectData(projectId);
   const sha256 = data.mediaBlob ? await sha256HexOfBlob(data.mediaBlob) : null;
@@ -136,5 +136,7 @@ export async function exportProjectPackage(projectId: string, adapter: StorageAd
     ops: data.ops,
     machineId: data.machineId,
     exportedAtUs: wallClockNowUs(),
+    // 外部机器送回反馈时，来源关系随包带回，便于内部验证谱系。
+    ...(data.project.sanitizedFrom ? { sanitized: data.project.sanitizedFrom } : {}),
   });
 }

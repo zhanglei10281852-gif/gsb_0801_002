@@ -8,7 +8,7 @@
 
 import { canonicalStringify, sha256HexOfText } from '../lib/hash';
 import { isMicros, type Micros } from '../lib/time';
-import type { Annotation, Approval, MediaKind, Op, Project } from '../lib/types';
+import type { Annotation, Approval, MediaKind, Op, Project, SanitizedOrigin } from '../lib/types';
 import { ANNOTATION_STATUSES } from '../lib/types';
 
 export const PACKAGE_FORMAT = 'field-review-package';
@@ -36,6 +36,8 @@ export interface ReviewPackage {
   media: PackageMediaSection;
   /** 完整操作记录，按 seq 升序、从 1 连续。 */
   ops: Op[];
+  /** 脱敏包标记：从指定审批快照派生时可验证的来源关系。 */
+  sanitized?: SanitizedOrigin;
   checksum: string;
 }
 
@@ -46,6 +48,7 @@ export async function sealPackage(input: {
   ops: Op[];
   machineId: string;
   exportedAtUs: Micros;
+  sanitized?: SanitizedOrigin;
 }): Promise<ReviewPackage> {
   const ops = normalizeOps(input.ops);
   const body: Omit<ReviewPackage, 'packageId' | 'checksum'> = {
@@ -56,6 +59,7 @@ export async function sealPackage(input: {
     project: input.project,
     media: input.media,
     ops,
+    ...(input.sanitized ? { sanitized: input.sanitized } : {}),
   };
   const checksum = await sha256HexOfText(canonicalStringify(body));
   return { ...body, packageId: checksum, checksum };
@@ -112,6 +116,7 @@ export async function parseAndValidatePackage(text: string): Promise<ReviewPacka
   }
   validateProject(pkg.project);
   validateMedia(pkg.media);
+  if (pkg.sanitized !== undefined) validateSanitized(pkg.sanitized);
   if (!Array.isArray(pkg.ops)) throw new PackageError('包内操作记录缺失');
   pkg.ops.forEach(validateOp);
   validateOpChain(pkg.ops);
@@ -139,6 +144,18 @@ function validateMedia(m: PackageMediaSection): void {
   }
   if (m.sha256 !== null && !/^[0-9a-f]{64}$/.test(m.sha256 ?? '')) {
     throw new PackageError('媒体指纹格式非法');
+  }
+}
+
+function validateSanitized(s: SanitizedOrigin): void {
+  if (typeof s.approvalId !== 'string' || !s.approvalId) {
+    throw new PackageError('脱敏包缺少来源审批标识');
+  }
+  if (!Number.isInteger(s.headSeq) || s.headSeq < 0) {
+    throw new PackageError('脱敏包来源冻结点非法');
+  }
+  if (!/^[0-9a-f]{64}$/.test(s.snapshotHash)) {
+    throw new PackageError('脱敏包来源快照哈希非法');
   }
 }
 

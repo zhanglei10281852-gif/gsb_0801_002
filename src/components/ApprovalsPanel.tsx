@@ -5,6 +5,7 @@ import { diffAnnotations, summarizeDiff, type DiffEntry } from '../lib/diff';
 import { formatUs } from '../lib/time';
 import type { Annotation, Approval } from '../lib/types';
 import type { ReviewSession } from '../state/session';
+import { serializePackage } from '../transfer/package';
 
 interface Props {
   session: ReviewSession;
@@ -36,6 +37,17 @@ export function ApprovalsPanel({ session, approvals, current, onJump }: Props) {
   };
 
   const comparing = approvals.find((a) => a.id === compareId) ?? null;
+
+  const derivePackage = async (a: Approval) => {
+    const pkg = await session.deriveSanitizedPackage(a.id);
+    const blob = new Blob([serializePackage(pkg)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `${a.label}.sanitized.reviewpack.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+  };
 
   return (
     <div className="approvals-panel">
@@ -117,6 +129,13 @@ export function ApprovalsPanel({ session, approvals, current, onJump }: Props) {
                   onClick={() => setCompareId(compareId === a.id ? null : a.id)}
                 >
                   {compareId === a.id ? '收起比较' : '与当前比较'}
+                </button>
+                <button
+                  className="btn btn-small"
+                  title="导出脱敏审阅包：不含媒体与作者信息，外部反馈可接回原项目谱系"
+                  onClick={() => void derivePackage(a)}
+                >
+                  派生脱敏包
                 </button>
                 {a.status === 'active' && (
                   <button

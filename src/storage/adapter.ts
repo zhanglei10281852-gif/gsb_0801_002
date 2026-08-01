@@ -7,6 +7,7 @@
 
 import type {
   Annotation,
+  Approval,
   Conflict,
   ImportRecord,
   Op,
@@ -129,6 +130,13 @@ export interface StorageAdapter {
 
   /** 只读分析包的谱系：共同祖先、包带来的分支规模、本机领先规模。 */
   analyzeImport(pkg: ReviewPackage): Promise<ImportLineage>;
+
+  /** 脱敏派生读取：审批快照 + 冻结点之前的完整 op 历史（不含媒体）。 */
+  exportApprovalData(approvalId: string): Promise<{
+    project: Project;
+    approval: Approval;
+    ops: Op[];
+  }>;
 
   // ---------- 审批快照 ----------
 

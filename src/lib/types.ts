@@ -38,8 +38,23 @@ export interface Project {
   mediaSha256?: string;
   /** 项目来源机器（导入的项目记录导出方机器指纹）。 */
   originMachineId?: string;
+  /**
+   * 脱敏派生包的 id 盐：外部机器分配批注 id 时携带，
+   * 保证外部新 id 与内部计数器产生的 id 永不冲突。
+   */
+  externalSalt?: string;
+  /** 该项目由脱敏包派生时，记录来源审批快照（反馈送回时可验证）。 */
+  sanitizedFrom?: SanitizedOrigin;
   createdAtUs: Micros;
   updatedAtUs: Micros;
+}
+
+/** 脱敏包的来源关系：从哪个审批快照派生、冻结点、快照内容哈希。 */
+export interface SanitizedOrigin {
+  approvalId: string;
+  headSeq: number;
+  /** sha256(规范化 JSON(快照批注集合))，用于反馈送回时验证来源。 */
+  snapshotHash: string;
 }
 
 export type OpKind =

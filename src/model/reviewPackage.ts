@@ -1,11 +1,12 @@
-import type { ProjectMediaReference } from './operations';
-import type { Operation } from './operations';
+import type { ProjectMediaReference } from "./operations";
+import type { Operation } from "./operations";
 
-export const REVIEW_PACKAGE_FORMAT = 'application/vnd.local-media-review.package+json';
-export const REVIEW_PACKAGE_VERSION = 1;
+export const REVIEW_PACKAGE_FORMAT =
+  "application/vnd.local-media-review.package+json";
+export const REVIEW_PACKAGE_VERSION = 2;
 
 export interface MediaFingerprint {
-  algorithm: 'sha-256';
+  algorithm: "sha-256";
   value: string;
 }
 
@@ -28,6 +29,8 @@ export interface ReviewPackageManifest {
   operationCount: number;
   headIds: string[];
   operationsChecksum: string;
+  lineage: string[];
+  approvedSnapshotIds: string[];
 }
 
 export interface ReviewPackage {

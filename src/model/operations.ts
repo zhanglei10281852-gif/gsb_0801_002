@@ -70,6 +70,28 @@ export interface ResolveConflictOperation extends OperationBase {
   annotation: Annotation;
 }
 
+export interface ApprovalSnapshot {
+  snapshotId: string;
+  label: string;
+  approvedAt: string;
+  approvedBy: string;
+  position: MicrosecondString;
+  headIds: string[];
+  annotationStates: Record<string, Annotation>;
+}
+
+export interface ApproveSnapshotOperation extends OperationBase {
+  type: 'snapshot.approve';
+  snapshot: ApprovalSnapshot;
+}
+
+export interface WithdrawApprovalOperation extends OperationBase {
+  type: 'snapshot.withdraw';
+  snapshotId: string;
+  reason: string;
+  at: string;
+}
+
 export type Operation =
   | CreateProjectOperation
   | RenameProjectOperation
@@ -77,7 +99,9 @@ export type Operation =
   | AddAnnotationOperation
   | UpdateAnnotationOperation
   | DeleteAnnotationOperation
-  | ResolveConflictOperation;
+  | ResolveConflictOperation
+  | ApproveSnapshotOperation
+  | WithdrawApprovalOperation;
 
 export function isAnnotationMutation(operation: Operation): boolean {
   return (
@@ -88,6 +112,10 @@ export function isAnnotationMutation(operation: Operation): boolean {
   );
 }
 
+export function isSnapshotOperation(operation: Operation): boolean {
+  return operation.type === 'snapshot.approve' || operation.type === 'snapshot.withdraw';
+}
+
 export type OperationPayload =
   | Omit<CreateProjectOperation, keyof OperationBase>
   | Omit<RenameProjectOperation, keyof OperationBase>
@@ -95,4 +123,6 @@ export type OperationPayload =
   | Omit<AddAnnotationOperation, keyof OperationBase>
   | Omit<UpdateAnnotationOperation, keyof OperationBase>
   | Omit<DeleteAnnotationOperation, keyof OperationBase>
-  | Omit<ResolveConflictOperation, keyof OperationBase>;
+  | Omit<ResolveConflictOperation, keyof OperationBase>
+  | Omit<ApproveSnapshotOperation, keyof OperationBase>
+  | Omit<WithdrawApprovalOperation, keyof OperationBase>;

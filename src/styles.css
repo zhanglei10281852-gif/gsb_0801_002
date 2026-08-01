@@ -1,6 +1,12 @@
 :root {
   color-scheme: dark;
-  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-family:
+    Inter,
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    "Segoe UI",
+    sans-serif;
   background: #0d1117;
   color: #e6edf3;
   --panel: #151b23;
@@ -27,7 +33,11 @@ body {
   min-width: 320px;
   min-height: 100vh;
   background:
-    radial-gradient(circle at top left, rgba(88, 166, 255, 0.12), transparent 34rem),
+    radial-gradient(
+      circle at top left,
+      rgba(88, 166, 255, 0.12),
+      transparent 34rem
+    ),
     var(--background, #0d1117);
 }
 
@@ -274,13 +284,12 @@ textarea {
 .timeline-ruler {
   height: 1.4rem;
   border-bottom: 1px solid var(--line);
-  background:
-    repeating-linear-gradient(
-      90deg,
-      transparent 0,
-      transparent 9.9%,
-      rgba(139, 148, 158, 0.3) 10%
-    );
+  background: repeating-linear-gradient(
+    90deg,
+    transparent 0,
+    transparent 9.9%,
+    rgba(139, 148, 158, 0.3) 10%
+  );
 }
 
 .timeline-track {
@@ -299,6 +308,22 @@ textarea {
   font-size: 0.72rem;
   overflow: hidden;
   cursor: pointer;
+}
+
+.timeline-snapshot {
+  position: absolute;
+  top: -0.2rem;
+  transform: translateX(-50%);
+  width: 1.25rem;
+  height: 1.25rem;
+  border-radius: 50%;
+  border: 2px solid #0d1117;
+  background: var(--success);
+  color: #00111f;
+  font-size: 0.75rem;
+  font-weight: 800;
+  z-index: 2;
+  padding: 0;
 }
 
 .timeline-playhead {
@@ -377,10 +402,18 @@ textarea {
   border: 1px solid currentColor;
 }
 
-.status-draft { color: var(--draft); }
-.status-open { color: var(--open); }
-.status-resolved { color: var(--success); }
-.status-rejected { color: var(--danger); }
+.status-draft {
+  color: var(--draft);
+}
+.status-open {
+  color: var(--open);
+}
+.status-resolved {
+  color: var(--success);
+}
+.status-rejected {
+  color: var(--danger);
+}
 
 .tag-list {
   display: flex;
@@ -446,6 +479,59 @@ textarea {
   gap: 0.25rem;
 }
 
+.snapshot-list {
+  display: grid;
+  gap: 0.5rem;
+  margin: 0.75rem 0;
+}
+
+.snapshot-item {
+  text-align: left;
+  display: grid;
+  gap: 0.2rem;
+  border-color: rgba(63, 185, 80, 0.4);
+}
+
+.snapshot-item.selected {
+  border-color: var(--success);
+}
+
+.snapshot-item.withdrawn {
+  opacity: 0.65;
+}
+
+.diff-panel {
+  border-top: 1px solid var(--line);
+  padding-top: 0.75rem;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.diff-list {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.diff-item {
+  border-left: 3px solid var(--line);
+  padding: 0.45rem;
+  background: var(--panel-2);
+  border-radius: 6px;
+  display: grid;
+  gap: 0.2rem;
+  font-size: 0.85rem;
+}
+
+.diff-added {
+  border-color: var(--success);
+}
+.diff-removed {
+  border-color: var(--danger);
+}
+.diff-modified {
+  border-color: var(--warning);
+}
+
 .spinner {
   width: 1.2rem;
   height: 1.2rem;
@@ -457,7 +543,9 @@ textarea {
 }
 
 @keyframes spin {
-  to { transform: rotate(360deg); }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @media (max-width: 900px) {

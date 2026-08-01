@@ -26,7 +26,15 @@ import { canonicalize, fnv1a64Hex } from './hash';
  */
 
 export const PACKAGE_FORMAT = 'mrvpkg';
-export const PACKAGE_VERSION = 2;
+export const PACKAGE_VERSION = 3;
+/**
+ * Versions this build can READ. We always WRITE the latest, but a receiver must
+ * still be able to import packages exported before the redaction capability was
+ * added (v2), so the offline recovery path never orphans an older handoff. v3
+ * only adds the OPTIONAL `redaction` field, so older packages remain structurally
+ * valid.
+ */
+export const SUPPORTED_VERSIONS: readonly number[] = [2, 3];
 
 export interface MediaFingerprint {
   mediaId: string;
@@ -64,6 +72,24 @@ export interface PackageLineage {
   approvedIds: string[];
 }
 
+/**
+ * Present only on a REDACTED package derived from an approval snapshot (see
+ * redaction.ts). It records, verifiably, which approved snapshot the package was
+ * derived from — so external feedback built on it can be reconnected to the
+ * origin project's genealogy — without carrying any real author names or media
+ * identity. The internal op history is NOT included; the ops are reconstructed
+ * from the frozen snapshot with aliased authors.
+ */
+export interface RedactionInfo {
+  redacted: true;
+  /** The approval snapshot id this redacted package was derived from. */
+  fromApprovalId: string;
+  fromApprovalLabel: string;
+  approvedAt: number;
+  /** Human note describing what was redacted / preserved. */
+  aliasNote: string;
+}
+
 export interface PackageBody {
   format: typeof PACKAGE_FORMAT;
   version: number;
@@ -75,6 +101,8 @@ export interface PackageBody {
   media: MediaFingerprint | null;
   provenance: PackageProvenance;
   lineage: PackageLineage;
+  /** Present only on redacted packages for external collaboration. */
+  redaction?: RedactionInfo;
   /** Total ops carried; lets a receiver show progress before parsing all. */
   opCount: number;
   /** The complete, ordered operation log. */
@@ -112,6 +140,8 @@ export interface BuildPackageInput {
   ops: Operation[];
   provenance: PackageProvenance;
   lineage: PackageLineage;
+  /** Set only when building a redacted package for external collaboration. */
+  redaction?: RedactionInfo;
 }
 
 /** Assemble a signed (checksummed) review package. */
@@ -123,6 +153,7 @@ export function buildPackage(input: BuildPackageInput): ReviewPackage {
     media: input.media,
     provenance: input.provenance,
     lineage: input.lineage,
+    ...(input.redaction ? { redaction: input.redaction } : {}),
     opCount: input.ops.length,
     ops: input.ops,
   };
@@ -167,7 +198,7 @@ export function verify(parsed: unknown): PackageVerification {
   if (p.format !== PACKAGE_FORMAT) {
     return { ok: false, reason: 'bad-format', message: '不是审阅包格式' };
   }
-  if (p.version !== PACKAGE_VERSION) {
+  if (typeof p.version !== 'number' || !SUPPORTED_VERSIONS.includes(p.version)) {
     return {
       ok: false,
       reason: 'unsupported-version',

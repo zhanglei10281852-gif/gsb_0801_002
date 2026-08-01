@@ -26,6 +26,7 @@ import {
 } from '../core/reviewPackage';
 import { PackageImporter, type ImportProgress, type ImportResult } from '../core/importer';
 import { diffAnnotations, type VersionDiff } from '../core/diff';
+import { deriveRedactedPackageContent, REDACTED_TEAM } from '../core/redaction';
 import type { ApprovalSnapshot } from '../core/model';
 
 /**
@@ -475,15 +476,89 @@ export const useStore = defineStore('review', () => {
         provenance,
         lineage,
       });
-      const blob = new Blob([serializePackage(pkg)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      const safeName = proj.name.replace(/[^\w\u4e00-\u9fa5-]+/g, '_').slice(0, 40);
-      a.href = url;
-      a.download = `${safeName || 'review'}.mrvpkg.json`;
-      a.click();
-      // Give the browser a tick to start the download before revoking.
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadPackage(pkg, proj.name);
+    } catch (err) {
+      handleError(err);
+    } finally {
+      exporting.value = false;
+    }
+  }
+
+  /** Serialize a package to a .mrvpkg.json blob and trigger a local download. */
+  function downloadPackage(pkg: ReviewPackage, projectName: string, suffix = ''): void {
+    const blob = new Blob([serializePackage(pkg)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeName = projectName.replace(/[^\w\u4e00-\u9fa5-]+/g, '_').slice(0, 40);
+    a.href = url;
+    a.download = `${safeName || 'review'}${suffix}.mrvpkg.json`;
+    a.click();
+    // Give the browser a tick to start the download before revoking.
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  /**
+   * Export a REDACTED review package derived from an approval snapshot, for
+   * external collaboration. It carries NO raw media and NO internal author
+   * names: the op log is reconstructed from the frozen snapshot with authors
+   * aliased and media identity stripped (duration kept so the timeline aligns).
+   * Stable annotation ids and integer-micros bounds are preserved, and a fresh
+   * lineage packageId is minted + recorded on the origin project so external
+   * feedback built on this package reconnects to the genealogy as a branch. The
+   * approved snapshot itself is only READ — never modified.
+   */
+  async function exportRedactedPackage(approvalId: string): Promise<void> {
+    if (!session.value || !project.value) return;
+    exporting.value = true;
+    try {
+      const proj = project.value;
+      const approval = proj.approvals.find((a) => a.id === approvalId);
+      if (!approval) {
+        errorMessage.value = '找不到指定的审批快照，无法导出脱敏包。';
+        return;
+      }
+      // Frontier: synthetic redacted ops sit ABOVE everything the origin log has,
+      // so on round-trip they are safe no-ops (ids already exist) and can never
+      // rewrite approved content.
+      const ops = session.value.getOps();
+      const baseSeq = ops.reduce((m, o) => Math.max(m, o.seq), 0);
+      const { ops: redactedOps, media, redaction } = deriveRedactedPackageContent(
+        approval,
+        proj.id,
+        proj.name,
+        baseSeq,
+      );
+
+      // Mint a lineage id for the redacted package and record it as an EXPORT on
+      // the origin project. Parents = the package ids we already know, so the
+      // returning external feedback finds a common ancestor here and merges as a
+      // branch instead of overwriting.
+      const packageId = `pkg-redacted-${newId()}`;
+      const parents = proj.lineage.map((l) => l.packageId);
+      await session.value.markLineage(
+        packageId,
+        parents,
+        redactedOps.map((o) => o.opId),
+        'export',
+      );
+
+      const provenance: PackageProvenance = {
+        // Deliberately NOT the real author — external parties must not see it.
+        exportedBy: REDACTED_TEAM,
+        exportedByOrigin: 'redacted',
+        exportedAt: Date.now(),
+        tool: 'Local Media Review Station (redacted export)',
+      };
+      const lineage: PackageLineage = { packageId, parents, approvedIds: [approval.id] };
+      const pkg = buildPackage({
+        project: { id: proj.id, name: proj.name, createdAt: proj.createdAt },
+        media,
+        ops: redactedOps,
+        provenance,
+        lineage,
+        redaction,
+      });
+      downloadPackage(pkg, proj.name, '.redacted');
     } catch (err) {
       handleError(err);
     } finally {
@@ -657,6 +732,7 @@ export const useStore = defineStore('review', () => {
     setActive,
     dismissError,
     exportPackage,
+    exportRedactedPackage,
     loadPackageFile,
     confirmImport,
     pauseImport,

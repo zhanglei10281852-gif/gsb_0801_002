@@ -22,6 +22,7 @@ const emit = defineEmits<{
   (e: 'approve'): void;
   (e: 'withdraw', approvalId: string): void;
   (e: 'select', approvalId: string | null): void;
+  (e: 'export-redacted', approvalId: string): void;
 }>();
 
 function when(ts: number): string {
@@ -58,6 +59,14 @@ function when(ts: number): string {
           <span v-if="a.withdrawn" class="tag">已撤回</span>
           <span v-else-if="a.id === activeApprovalId" class="tag">当前批准</span>
           <span class="spacer" />
+          <button
+            class="ghost"
+            style="padding: 2px 8px"
+            title="导出脱敏审阅包（供外部协作，不含原始媒体与内部作者信息）"
+            @click.stop="emit('export-redacted', a.id)"
+          >
+            脱敏导出
+          </button>
           <button
             v-if="!a.withdrawn"
             class="ghost danger"

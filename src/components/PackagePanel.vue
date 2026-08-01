@@ -178,6 +178,14 @@ const CLASS_LABEL: Record<string, string> = {
 
       <!-- Staged package awaiting confirmation -->
       <template v-else-if="pending">
+        <div
+          v-if="pending.redaction"
+          class="banner warn"
+        >
+          🕶️ 这是一份<strong>脱敏审阅包</strong>（来自外部协作反馈），派生自审批快照
+          「{{ pending.redaction.fromApprovalLabel }}」。不含原始媒体与内部作者信息；
+          导入后将按共同祖先<strong>作为分支合并</strong>接回项目谱系，不会覆盖当前项目或改动已批准内容。
+        </div>
         <div class="field">
           <label>项目</label>
           <div>{{ pending.project.name }}</div>

@@ -374,6 +374,7 @@ const showWorkspace = computed(
           @approve="doApprove"
           @withdraw="doWithdraw"
           @select="(id) => store.setCompareSnapshot(id)"
+          @export-redacted="(id) => store.exportRedactedPackage(id)"
         />
 
         <div class="panel">
